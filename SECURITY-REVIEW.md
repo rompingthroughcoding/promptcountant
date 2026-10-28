@@ -3,7 +3,7 @@
 **Reviewed:** 2026-10-28
 **Extension:** `smaglio81.promptcountant`
 **Reviewed release:** `0.2.0`
-**Source tag checkout:** `v0.2.0`, commit `3780bfe542417a1c8fc62e1acb97b3d65b23b8ce`
+**Source tag checkout:** [`v0.2.0`](https://github.com/smaglio81/promptcountant/tree/v0.2.0), commit `a1e9de886e6dcb693f805be337ac23d790a5230c`
 
 ## Summary
 
@@ -44,10 +44,16 @@ The package inspection reported runtime dependencies `js-yaml` 4.1.1, `sql.js` 1
 
 ## Artifact and source limitations
 
-The independent package inspection reported that the Marketplace VSIX and GitHub release VSIX matched byte-for-byte, with SHA-256:
+The Marketplace VSIX downloaded for this follow-up has SHA-256:
 
 `278f85ed32bed811f47628d60d5af967f854bdeba5cf0e361d7938a4b8e3c262`
 
-However, source-to-binary reproducibility was not proven. The independent package inspection identified source commit `a1e9de886e6dcb693f805be337ac23d790a5230c`, while a fresh checkout of the `v0.2.0` source tag during preparation of this report resolved to `3780bfe542417a1c8fc62e1acb97b3d65b23b8ce`. This discrepancy is unresolved; treat the correspondence between the inspected package and source as partial rather than fully reproducible.
+The release tag `v0.2.0` resolves to `a1e9de886e6dcb693f805be337ac23d790a5230c`. The separate branch also named `v0.2.0` resolves to `3780bfe542417a1c8fc62e1acb97b3d65b23b8ce`; an earlier shallow checkout followed that branch rather than the release tag, creating the apparent source-commit discrepancy.
 
-Package acquisition and static inspection were performed without installing or executing the extension, installing its dependencies, or building it. The user-provided vscan.dev analysis was not consulted for this review.
+I checked out the exact release tag, installed its locked dependencies with `npm ci --ignore-scripts`, and built with Node.js 24.22.1, TypeScript 5.9.3, and `@vscode/vsce` 3.9.1. All **18 of 18** compiled first-party JavaScript files match the published VSIX after normalizing CRLF/LF line endings; 11 match byte-for-byte and the other 7 differ only in line endings. All **18 of 18** source maps match byte-for-byte.
+
+I also rebuilt the VSIX and compared every archive entry with the Marketplace VSIX: both contain **115 files**, with no missing or extra entries. **102 files are byte-identical**; the other 13 become identical after normalizing CRLF/LF line endings. This includes the packaged dependencies, manifest, and resources. The manifest and bundled pricing fallback also match the release-tag source semantically as JSON.
+
+**Conclusion:** The release-tag source corresponds to the complete published VSIX payload with high confidence. The archive containers themselves are not byte-identical; this comparison establishes file-content correspondence rather than a byte-for-byte reproducible VSIX archive.
+
+The extension was not installed or run. For the source-to-package comparison only, build dependencies were installed with lifecycle scripts disabled, then the source was compiled and packaged. The user-provided vscan.dev analysis was not consulted for this review.
