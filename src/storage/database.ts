@@ -14,6 +14,17 @@ import {
   ReportRow
 } from '../types';
 
+const SESSION_FILE_LAST_MODIFIED_SQL = `(
+  SELECT MAX(p.last_modified)
+  FROM processed_files p
+  WHERE p.file_path IN (
+    s.chat_sessions_path || char(92) || s.session_id || '.jsonl',
+    s.chat_sessions_path || char(92) || s.session_id || '.json',
+    s.chat_sessions_path || '/' || s.session_id || '.jsonl',
+    s.chat_sessions_path || '/' || s.session_id || '.json'
+  )
+)`;
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type SqlDb = any;
 type SqlValue = number | string | Uint8Array | null;
@@ -203,13 +214,13 @@ export class PromptAnalyzerDb {
       `SELECT w.hash,
               w.display_name,
               w.workspace_path,
-              MAX(t.timestamp) AS latest_activity,
+              MAX(COALESCE(${SESSION_FILE_LAST_MODIFIED_SQL}, t.timestamp)) AS latest_activity,
               COUNT(DISTINCT s.session_id) AS session_count
        FROM workspaces w
        LEFT JOIN sessions s ON s.workspace_hash = w.hash
        LEFT JOIN turns    t ON t.session_id = s.session_id
        GROUP BY w.hash
-       ORDER BY latest_activity DESC NULLS LAST`
+       ORDER BY latest_activity DESC NULLS LAST, w.display_name COLLATE NOCASE ASC`
     );
   }
 
@@ -261,16 +272,17 @@ export class PromptAnalyzerDb {
               s.workspace_hash,
               s.display_name,
               s.created_at,
-              s.updated_at,
+              COALESCE(${SESSION_FILE_LAST_MODIFIED_SQL}, s.updated_at, s.created_at) AS updated_at,
               s.chat_sessions_path,
-                s.telemetry_disabled,
-                COUNT(t.id)           AS total_turns,
+              s.telemetry_disabled,
+              COUNT(t.id)           AS total_turns,
               SUM(t.estimated_cost) AS total_cost
        FROM sessions s
        LEFT JOIN turns t ON t.session_id = s.session_id AND t.is_completed = 1
        ${where}
        GROUP BY s.session_id
-       ORDER BY COALESCE(s.updated_at, s.created_at) DESC NULLS LAST`,
+       ORDER BY COALESCE(${SESSION_FILE_LAST_MODIFIED_SQL}, s.updated_at, s.created_at) DESC NULLS LAST,
+                s.display_name COLLATE NOCASE ASC`,
       params
     );
   }
@@ -532,6 +544,41 @@ export class PromptAnalyzerDb {
   }
 
   // ─── Lifecycle ───────────────────────────────────────────────────────────────
+
+  /**
+   * Runs a read-only query against another SQLite file (e.g. VS Code's
+   * `state.vscdb` or `agent-host.db`). The file is loaded into a separate,
+   * throwaway in-memory sql.js database, so the original is never opened for
+   * writing. Returns an empty array when the file is missing or unreadable.
+   */
+  queryExternalDb<T>(dbPath: string, sql: string, params: SqlValue[] = []): T[] {
+    let externalDb: SqlDb | undefined;
+    try {
+      externalDb = new this.SQL.Database(fs.readFileSync(dbPath));
+      const stmt = externalDb.prepare(sql);
+      stmt.bind(params);
+      const rows: T[] = [];
+      while (stmt.step()) rows.push(stmt.getAsObject() as unknown as T);
+      stmt.free();
+      return rows;
+    } catch {
+      return [];
+    } finally {
+      externalDb?.close();
+    }
+  }
+
+  /** Reads one ItemTable value from a VS Code `state.vscdb` file, or null. */
+  readVsCodeStateValue(stateDbPath: string, key: string): string | null {
+    const value = this.queryExternalDb<{ value: unknown }>(
+      stateDbPath,
+      'SELECT value FROM ItemTable WHERE key = ?',
+      [key]
+    )[0]?.value;
+    if (typeof value === 'string') return value;
+    if (value instanceof Uint8Array) return Buffer.from(value).toString('utf8');
+    return null;
+  }
 
   close(): void {
     this.save();

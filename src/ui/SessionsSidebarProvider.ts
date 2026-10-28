@@ -1,6 +1,13 @@
 import * as vscode from 'vscode';
 import { PromptAnalyzerDb } from '../storage/database';
 import { DbWorkspace, DbSession, ReportScope } from '../types';
+import { sortSessionsByPinAndRecency, sortWorkspacesByPinnedSession } from './sessionOrdering';
+import { NativePinReader } from '../providers/copilot/nativePins';
+import { cliSessionIdFromChatPath } from '../providers/copilot/agentHostSessions';
+
+// VS Code flushes workspace storage lazily, so pin changes land on disk
+// some time after the click; polling a few cached stat calls picks them up.
+const NATIVE_PIN_POLL_MS = 5000;
 
 interface WorkspacePayload {
   hash: string;
@@ -23,6 +30,9 @@ interface SessionPayload {
   totalTurns: number;
   costLabel: string;
   updatedAt: number | null;
+  isPinned: boolean;
+  /** Copilot CLI session id for agent-host sessions; null for regular chats. */
+  cliSessionId: string | null;
 }
 
 interface IncomingMessage {
@@ -31,6 +41,8 @@ interface IncomingMessage {
   chatSessionsPath?: string;
   workspacePath?: string | null;
   workspaceHash?: string;
+  text?: string;
+  label?: string;
 }
 
 /**
@@ -50,10 +62,12 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
 
   private _view: vscode.WebviewView | undefined;
   private _lastStatus: string | null = null;
+  private _pinSignature = '';
 
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly db: PromptAnalyzerDb,
+    private readonly pinReader: NativePinReader,
     private readonly handlers: {
       onOpenSession: (sessionId: string, chatSessionsPath: string) => void;
       onOpenInExplorer: (workspacePath: string | null) => void;
@@ -69,6 +83,13 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       localResourceRoots: [this.extensionUri]
     };
     webviewView.webview.html = this.getHtml();
+
+    const pinPoll = setInterval(() => {
+      if (webviewView.visible && this.readPinnedSessionIds().changed) {
+        this.postData();
+      }
+    }, NATIVE_PIN_POLL_MS);
+    webviewView.onDidDispose(() => clearInterval(pinPoll));
 
     webviewView.webview.onDidReceiveMessage((msg: IncomingMessage) => {
       switch (msg.type) {
@@ -109,6 +130,12 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
           this.handlers.onOpenReport(scope);
           break;
         }
+        case 'copyText':
+          if (msg.text) {
+            void vscode.env.clipboard.writeText(msg.text);
+            vscode.window.setStatusBarMessage(`Promptcountant: copied ${msg.label ?? 'text'}`, 3000);
+          }
+          break;
       }
     });
   }
@@ -131,15 +158,33 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
 
   private postData(): void {
     if (!this._view) return;
-    const workspaces = this.db.getWorkspaces();
-    const payload: WorkspacePayload[] = workspaces.map(w =>
-      this.toWorkspacePayload(w, this.db.getSessions(w.hash))
+    const workspaceSessions = this.db.getWorkspaces().map(w => ({
+      workspace: w,
+      sessions: this.db.getSessions(w.hash)
+    }));
+    const { pinnedSessionIds } = this.readPinnedSessionIds();
+    const payload: WorkspacePayload[] = sortWorkspacesByPinnedSession(
+      workspaceSessions.map(({ workspace, sessions }) =>
+        this.toWorkspacePayload(workspace, sessions, pinnedSessionIds)
+      )
     );
     const totalCost = payload.reduce((sum, w) => sum + w.cost, 0);
     this._view.webview.postMessage({ type: 'data', workspaces: payload, totalCost });
   }
 
-  private toWorkspacePayload(w: DbWorkspace, sessions: DbSession[]): WorkspacePayload {
+  private readPinnedSessionIds(): { pinnedSessionIds: Set<string>; changed: boolean } {
+    const pinnedSessionIds = this.pinReader.getAllPinnedSessionIds();
+    const signature = [...pinnedSessionIds].sort().join('|');
+    const changed = signature !== this._pinSignature;
+    this._pinSignature = signature;
+    return { pinnedSessionIds, changed };
+  }
+
+  private toWorkspacePayload(
+    w: DbWorkspace,
+    sessions: DbSession[],
+    pinnedSessionIds: ReadonlySet<string>
+  ): WorkspacePayload {
     // All sessions under one workspace share the same chatSessions directory,
     // so the first session's path is representative. If a workspace has no
     // sessions yet, we leave it null and the "open chat folder" action is
@@ -156,14 +201,19 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       latestActivityLabel: formatCompactDate(w.latest_activity),
       costLabel: workspaceCost > 0 ? `$${workspaceCost.toFixed(2)}` : '',
       cost: workspaceCost,
-      sessions: sessions.map(s => ({
-        sessionId: s.session_id,
-        displayName: s.display_name,
-        chatSessionsPath: s.chat_sessions_path,
-        totalTurns: s.total_turns,
-        costLabel: s.total_cost != null ? `$${s.total_cost.toFixed(2)}` : '',
-        updatedAt: s.updated_at
-      }))
+      sessions: sortSessionsByPinAndRecency(
+        sessions.map(s => ({
+          sessionId: s.session_id,
+          displayName: s.display_name,
+          chatSessionsPath: s.chat_sessions_path,
+          totalTurns: s.total_turns,
+          costLabel: s.total_cost != null ? `$${s.total_cost.toFixed(2)}` : '',
+          updatedAt: s.updated_at,
+          isPinned: pinnedSessionIds.has(s.session_id),
+          cliSessionId: cliSessionIdFromChatPath(s.chat_sessions_path)
+        })),
+        pinnedSessionIds
+      )
     };
   }
 
@@ -295,6 +345,12 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       text-overflow: ellipsis;
       flex: 0 1 auto;
     }
+    .row .pin-indicator {
+      margin-left: 4px;
+      color: var(--vscode-editorWarning-foreground, var(--vscode-foreground));
+      font-size: 0.9em;
+      flex: 0 0 auto;
+    }
     .row .cost {
       margin-left: auto;
       padding-left: 8px;
@@ -393,8 +449,16 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       const f = state.filter.toLowerCase();
       return (
         session.displayName.toLowerCase().includes(f) ||
+        session.sessionId.toLowerCase().includes(f) ||
+        (session.cliSessionId || '').toLowerCase().includes(f) ||
         workspace.displayName.toLowerCase().includes(f)
       );
+    }
+
+    function sessionIdLines(session) {
+      return session.cliSessionId
+        ? ['Agent-host session ID: ' + session.sessionId, 'Copilot CLI session ID: ' + session.cliSessionId]
+        : ['Session ID: ' + session.sessionId];
     }
 
     function render() {
@@ -469,14 +533,19 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
           if (expanded) {
             for (const s of visibleSessions) {
               const turnsLabel = s.totalTurns + ' turn' + (s.totalTurns === 1 ? '' : 's');
+              const pinIndicator = s.isPinned
+                ? '<span class="pin-indicator" title="Pinned in VS Code Chat" aria-label="Pinned">📌</span>'
+                : '';
               out.push(
                 '<div class="row level-2" data-action="open-session" ' +
                     'data-session="' + escapeHtml(s.sessionId) + '" ' +
+                    'data-cli-session="' + escapeHtml(s.cliSessionId || '') + '" ' +
                     'data-chat-path="' + escapeHtml(s.chatSessionsPath) + '" ' +
-                    'title="' + escapeHtml(s.displayName) + '">' +
+                    'title="' + escapeHtml([s.displayName].concat(sessionIdLines(s)).join('\\n')) + '">' +
                   '<span class="twisty empty">·</span>' +
                   '<span class="icon">' + chatIcon + '</span>' +
                   '<span class="label">' + escapeHtml(s.displayName) + '</span>' +
+                  pinIndicator +
                   '<span class="desc">' + escapeHtml(turnsLabel) + '</span>' +
                   (s.costLabel ? '<span class="cost">' + escapeHtml(s.costLabel) + '</span>' : '') +
                 '</div>'
@@ -556,8 +625,12 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       } else if (action === 'open-session') {
         e.preventDefault();
         const sessId = row.dataset.session || '';
+        const cliSessId = row.dataset.cliSession || '';
         const chatPath = row.dataset.chatPath || '';
         const disabled = !sessId || !chatPath;
+        const copyItem = (text, label, menuText) =>
+          '<div class="ctx-menu-item" data-cmd="copyText" data-text="' + escapeHtml(text) + '" ' +
+              'data-label="' + escapeHtml(label) + '">' + menuText + '</div>';
         ctxMenu.innerHTML =
           '<div class="ctx-menu-item" data-cmd="openReport" data-scope="session" ' +
               'data-session="' + escapeHtml(sessId) + '">' +
@@ -572,7 +645,11 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
               'data-session="' + escapeHtml(sessId) + '" ' +
               'data-chat-path="' + escapeHtml(chatPath) + '">' +
             'Reveal in Explorer' +
-          '</div>';
+          '</div>' +
+          (cliSessId
+            ? copyItem(sessId, 'agent-host session ID', 'Copy Agent-Host Session ID') +
+              copyItem(cliSessId, 'Copilot CLI session ID', 'Copy CLI Session ID')
+            : copyItem(sessId, 'session ID', 'Copy Session ID'));
         ctxMenu.style.left = e.clientX + 'px';
         ctxMenu.style.top = e.clientY + 'px';
         ctxMenu.classList.add('visible');
@@ -600,6 +677,8 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
           sessionId: item.dataset.session,
           chatSessionsPath: item.dataset.chatPath
         });
+      } else if (cmd === 'copyText') {
+        vscode.postMessage({ type: 'copyText', text: item.dataset.text || '', label: item.dataset.label || '' });
       } else if (cmd === 'openReport') {
         const scope = item.dataset.scope;
         const payload = { type: 'openReport' };

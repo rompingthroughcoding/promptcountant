@@ -58,6 +58,44 @@ describe('buildSessionDetailHtml', () => {
     expect(html).not.toMatch(/<button id="open-in-code"\s+disabled/);
   });
 
+  it('shows the session ID for a regular chat session', () => {
+    const html = buildSessionDetailHtml({
+      session: makeSession({ session_id: 'chat-123' }),
+      turns: [],
+      chatSessionsPath: '/tmp/chatSessions',
+      workspacePath: null,
+      nonce: NONCE
+    });
+
+    expect(html).toContain('Session ID: <code class="session-id">chat-123</code>');
+    expect(html).not.toContain('Copilot CLI session ID');
+  });
+
+  it('shows both agent-host and Copilot CLI session IDs for agent-host sessions', () => {
+    const html = buildSessionDetailHtml({
+      session: makeSession({ session_id: 'host-456' }),
+      turns: [],
+      chatSessionsPath: '/home/me/.copilot/session-state/cli-789',
+      workspacePath: null,
+      nonce: NONCE
+    });
+
+    expect(html).toContain('Agent-host session ID: <code class="session-id">host-456</code>');
+    expect(html).toContain('Copilot CLI session ID: <code class="session-id">cli-789</code>');
+  });
+
+  it('omits the session ID line when no session is loaded', () => {
+    const html = buildSessionDetailHtml({
+      session: null,
+      turns: [],
+      chatSessionsPath: '',
+      workspacePath: null,
+      nonce: NONCE
+    });
+
+    expect(html).not.toContain('class="meta session-ids"');
+  });
+
   it('keeps the Open in Code button enabled even when no workspace path is known (opens the .jsonl file)', () => {
     const html = buildSessionDetailHtml({
       session: makeSession(),

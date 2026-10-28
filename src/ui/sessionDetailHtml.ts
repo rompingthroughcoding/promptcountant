@@ -1,4 +1,5 @@
 import { DbSession, DbTurn } from '../types';
+import { cliSessionIdFromChatPath } from '../providers/copilot/agentHostSessions';
 
 /**
  * Pure function that produces the HTML for the SessionDetailPanel webview.
@@ -22,6 +23,16 @@ export function buildSessionDetailHtml(input: SessionDetailHtmlInput): string {
 
   const sessionId = session?.session_id ?? '';
   const title = escapeHtml(session?.display_name ?? 'Session Detail');
+  const cliSessionId = cliSessionIdFromChatPath(chatSessionsPath);
+  const idHtml = (label: string, id: string) =>
+    `${label}: <code class="session-id">${escapeHtml(id)}</code>`;
+  const sessionIdsHtml = !sessionId
+    ? ''
+    : `<div class="meta session-ids">${
+        cliSessionId
+          ? `${idHtml('Agent-host session ID', sessionId)} &nbsp;&middot;&nbsp; ${idHtml('Copilot CLI session ID', cliSessionId)}`
+          : idHtml('Session ID', sessionId)
+      }</div>`;
   
   const totalCost = session?.total_cost != null ? `$${session.total_cost.toFixed(2)}` : 'N/A';
   const totalCredits = session?.total_cost != null ? String(Math.round(session.total_cost / 0.01)) : 'N/A';
@@ -76,6 +87,8 @@ export function buildSessionDetailHtml(input: SessionDetailHtmlInput): string {
     }
     .header-bar button:disabled { opacity: 0.5; cursor: default; }
     .meta { color: var(--vscode-descriptionForeground); font-size: 0.9em; }
+    .session-ids { margin-top: 2px; }
+    .session-id { font-family: var(--vscode-editor-font-family); user-select: all; }
     .table-wrapper { overflow-x: auto; }
     table { border-collapse: collapse; width: 100%; font-size: 0.9em; table-layout: fixed; }
     th {
@@ -149,7 +162,8 @@ export function buildSessionDetailHtml(input: SessionDetailHtmlInput): string {
     <div class="title-block">
       <h1>${title}</h1>
       <div class="meta">${turnCount} turn${turnCount !== 1 ? 's' : ''} &nbsp;&middot;&nbsp; Estimated total cost: <strong>${totalCost}</strong> &nbsp;&middot;&nbsp; ${totalCredits} AI credit${totalCredits === '1' ? '' : 's'}</div>
-    </div>
+            ${sessionIdsHtml}
+          </div>
     <div class="actions">
       <button id="open-in-explorer" ${openDisabledAttr} title="Reveal this session&#39;s .jsonl log in the OS file manager">Open in Explorer</button>
       <button id="open-in-code" ${openCodeDisabledAttr} title="Open this session&#39;s raw .jsonl log in a new editor tab">Open in Code</button>

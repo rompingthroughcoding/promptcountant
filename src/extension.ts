@@ -8,6 +8,7 @@ import { SessionDetailPanel } from './ui/SessionDetailPanel';
 import { ReportPanel } from './ui/ReportPanel';
 import { getWorkspaceStoragePathFromGlobal, allWorkspaceStoragePaths } from './utils/pathUtils';
 import { resolveSessionFilePath } from './providers/copilot/chatSessionsParser';
+import { NativePinReader } from './providers/copilot/nativePins';
 import { ReportScope } from './types';
 import { calculateTurnCost, refreshPricingCache } from './pricing/PricingService';
 
@@ -44,7 +45,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   output.appendLine(`[activate] workspaceStoragePaths=${workspaceStoragePaths.join(', ')}`);
 
   // ── Sidebar (single webview: filter + tree) ─────────────────────────────────
-  const sidebar = new SessionsSidebarProvider(context.extensionUri, db, {
+  const activeDb = db;
+  const pinReader = new NativePinReader(
+    (stateDbPath, key) => activeDb.readVsCodeStateValue(stateDbPath, key),
+    workspaceStoragePaths
+  );
+  const sidebar = new SessionsSidebarProvider(context.extensionUri, db, pinReader, {
     onOpenSession: (sessionId, chatSessionsPath) => {
       if (db) {
         SessionDetailPanel.show(context.extensionUri, db, sessionId, chatSessionsPath);

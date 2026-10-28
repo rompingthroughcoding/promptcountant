@@ -173,6 +173,8 @@ export function listSessionFiles(
 /**
  * Resolves the on-disk session file path for a given session ID, trying the
  * current JSONL format first and falling back to the legacy JSON format.
+ * Agent-host Copilot CLI sessions store their CLI session-state folder as the
+ * chat path, so their `events.jsonl` is used when no chat file exists.
  * Returns the JSONL path even if neither file exists (callers handle absence).
  */
 export function resolveSessionFilePath(chatSessionsPath: string, sessionId: string): string {
@@ -180,6 +182,8 @@ export function resolveSessionFilePath(chatSessionsPath: string, sessionId: stri
   if (fs.existsSync(jsonlPath)) return jsonlPath;
   const jsonPath = path.join(chatSessionsPath, `${sessionId}.json`);
   if (fs.existsSync(jsonPath)) return jsonPath;
+  const cliEventsPath = path.join(chatSessionsPath, 'events.jsonl');
+  if (fs.existsSync(cliEventsPath)) return cliEventsPath;
   return jsonlPath;
 }
 

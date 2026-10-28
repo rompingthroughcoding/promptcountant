@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import initSqlJs from 'sql.js';
 import { PromptAnalyzerDb } from '../src/storage/database';
 import { WorkspaceInfo, SessionInfo, TurnInfo, PricingEntry } from '../src/types';
 
@@ -49,6 +50,34 @@ describe('PromptAnalyzerDb', () => {
       db.upsertWorkspace({ ...workspace, workspacePath: null });
       const workspaces = db.getWorkspaces();
       expect(workspaces[0].workspace_path).toBeNull();
+    });
+
+    it('orders workspaces by the latest processed chat-file modification time', () => {
+      db.upsertWorkspace(workspace);
+      db.upsertWorkspace({ hash: 'abc456', displayName: 'another-project', workspacePath: null });
+      db.upsertSession({
+        sessionId: 'old-chat',
+        workspaceHash: 'abc123',
+        displayName: 'Old Chat',
+        chatSessionsPath: path.join(tmpDir, 'chats-one'),
+        telemetryDisabled: false,
+        createdAt: 100,
+        updatedAt: 5000
+      });
+      db.upsertSession({
+        sessionId: 'new-chat',
+        workspaceHash: 'abc456',
+        displayName: 'New Chat',
+        chatSessionsPath: path.join(tmpDir, 'chats-two'),
+        telemetryDisabled: false,
+        createdAt: 200,
+        updatedAt: 1000
+      });
+      db.setProcessedFile(path.join(tmpDir, 'chats-one', 'old-chat.jsonl'), 2000);
+      db.setProcessedFile(path.join(tmpDir, 'chats-two', 'new-chat.jsonl'), 3000);
+
+      expect(db.getWorkspaces().map(w => w.hash)).toEqual(['abc456', 'abc123']);
+      expect(db.getWorkspaces()[0].latest_activity).toBe(3000);
     });
   });
 
@@ -112,6 +141,16 @@ describe('PromptAnalyzerDb', () => {
       db.upsertSession(session);
       db.upsertSession({ ...session, sessionId: 'sess-2', displayName: 'Another' });
       expect(db.getSessions()).toHaveLength(2);
+    });
+
+    it('orders sessions by processed chat-file modification time', () => {
+      db.upsertSession({ ...session, sessionId: 'old-chat', updatedAt: 5000 });
+      db.upsertSession({ ...session, sessionId: 'new-chat', updatedAt: 1000 });
+      db.setProcessedFile('/some/path/old-chat.jsonl', 2000);
+      db.setProcessedFile('/some/path/new-chat.jsonl', 3000);
+
+      expect(db.getSessions('ws1').map(s => s.session_id)).toEqual(['new-chat', 'old-chat']);
+      expect(db.getSessions('ws1')[0].updated_at).toBe(3000);
     });
   });
 
@@ -370,6 +409,49 @@ describe('PromptAnalyzerDb', () => {
       expect(db.getSessions()).toHaveLength(0);
       expect(db.getTurns('sess-reset')).toHaveLength(0);
       expect(db.getProcessedFile('/path/file.jsonl')).toBeNull();
+    });
+  });
+
+  describe('readVsCodeStateValue', () => {
+    let stateDbPath: string;
+
+    beforeEach(async () => {
+      stateDbPath = path.join(tmpDir, 'state.vscdb');
+      const SQL = await initSqlJs({
+        locateFile: () => path.join(__dirname, '..', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm')
+      });
+      const stateDb = new SQL.Database();
+      stateDb.run('CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)');
+      stateDb.run('INSERT INTO ItemTable VALUES (?, ?)', ['text.key', '[{"pinned":true}]']);
+      stateDb.run('INSERT INTO ItemTable VALUES (?, ?)', ['blob.key', new TextEncoder().encode('{"a":1}')]);
+      stateDb.run('INSERT INTO ItemTable VALUES (?, ?)', ['number.key', 7]);
+      fs.writeFileSync(stateDbPath, Buffer.from(stateDb.export()));
+      stateDb.close();
+    });
+
+    it('returns null for missing files, corrupt files, missing keys, and non-text values', () => {
+      const corruptPath = path.join(tmpDir, 'corrupt.vscdb');
+      fs.writeFileSync(corruptPath, 'not a database');
+
+      expect(db.readVsCodeStateValue(path.join(tmpDir, 'missing.vscdb'), 'text.key')).toBeNull();
+      expect(db.readVsCodeStateValue(corruptPath, 'text.key')).toBeNull();
+      expect(db.readVsCodeStateValue(stateDbPath, 'absent.key')).toBeNull();
+      expect(db.readVsCodeStateValue(stateDbPath, 'number.key')).toBeNull();
+    });
+
+    it('reads text and blob values without modifying the state file', () => {
+      const before = fs.readFileSync(stateDbPath);
+
+      expect(db.readVsCodeStateValue(stateDbPath, 'text.key')).toBe('[{"pinned":true}]');
+      expect(db.readVsCodeStateValue(stateDbPath, 'blob.key')).toBe('{"a":1}');
+      expect(fs.readFileSync(stateDbPath).equals(before)).toBe(true);
+    });
+
+    it('runs parameterized queries against another SQLite file', () => {
+      expect(
+        db.queryExternalDb<{ key: string }>(stateDbPath, 'SELECT key FROM ItemTable WHERE key LIKE ? ORDER BY key', ['%.key'])
+      ).toEqual([{ key: 'blob.key' }, { key: 'number.key' }, { key: 'text.key' }]);
+      expect(db.queryExternalDb(path.join(tmpDir, 'missing.db'), 'SELECT 1')).toEqual([]);
     });
   });
 });

@@ -106,6 +106,12 @@ describe('chatSessionsParser', () => {
     it('returns the .jsonl path when neither file exists', () => {
       expect(resolveSessionFilePath(tmpDir, 'missing')).toMatch(/missing\.jsonl$/);
     });
+
+    it('falls back to a Copilot CLI events.jsonl for agent-host sessions', () => {
+      const expected = path.join(tmpDir, 'events.jsonl');
+      fs.writeFileSync(expected, '');
+      expect(resolveSessionFilePath(tmpDir, 'agent-host-id')).toBe(expected);
+    });
   });
 
   // ── parseChatSessionFile ────────────────────────────────────────────────────
