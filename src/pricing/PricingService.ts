@@ -94,8 +94,12 @@ export async function refreshPricingCache(db: PromptAnalyzerDb): Promise<void> {
     const controller = new AbortController();
     const timerId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
-    const response = await fetch(PRICING_URL, { signal: controller.signal });
-    clearTimeout(timerId);
+    let response: Response;
+    try {
+      response = await fetch(PRICING_URL, { signal: controller.signal });
+    } finally {
+      clearTimeout(timerId);
+    }
 
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);

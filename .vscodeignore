@@ -6,6 +6,8 @@ test/**
 test-integration/**
 out/test/**
 node_modules/.cache/**
+coverage/**
+SECURITY-REVIEW.md
 *.vsix
 jest.config.js
 jest.integration.config.js

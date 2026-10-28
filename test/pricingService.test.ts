@@ -1,5 +1,9 @@
-import { parsePricingYaml, calculateTurnCost } from '../src/pricing/PricingService';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { parsePricingYaml, calculateTurnCost, refreshPricingCache } from '../src/pricing/PricingService';
 import { PricingEntry, TurnInfo } from '../src/types';
+import { PromptAnalyzerDb } from '../src/storage/database';
 
 // We test calculateTurnCost without a real DB by providing a stub db
 function makeStubDb(entry: PricingEntry | null): { getPricingEntry: (name: string) => PricingEntry | null } {
@@ -9,6 +13,58 @@ function makeStubDb(entry: PricingEntry | null): { getPricingEntry: (name: strin
 }
 
 describe('PricingService', () => {
+  describe('refreshPricingCache', () => {
+    let tempDir: string;
+    let db: PromptAnalyzerDb;
+
+    beforeEach(async () => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-pricing-test-'));
+      db = await PromptAnalyzerDb.create(path.join(tempDir, 'pricing.db'));
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+      db.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    it('does not fetch when the pricing cache is still fresh', async () => {
+      db.setPricingEntries(parsePricingYaml('- model: gpt-4.1\n  input: 2\n  output: 8'), Date.now());
+      const fetchSpy = jest.spyOn(global, 'fetch');
+
+      await refreshPricingCache(db);
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('fetches and stores pricing when the cache is empty', async () => {
+      jest.spyOn(global, 'fetch').mockResolvedValue(
+        new Response('- model: gpt-4.1\n  input: 2\n  cached_input: 1\n  output: 8', { status: 200 })
+      );
+
+      await refreshPricingCache(db);
+
+      expect(db.getPricingEntry('gpt-4.1')).toMatchObject({
+        inputPerM: 2,
+        cachedInputPerM: 1,
+        outputPerM: 8
+      });
+      expect(db.getPricingFetchedAt()).toBeGreaterThan(0);
+    });
+
+    it('seeds bundled prices when the pricing request fails and the cache is empty', async () => {
+      jest.spyOn(global, 'fetch').mockRejectedValue(new Error('offline'));
+
+      await refreshPricingCache(db);
+
+      expect(db.getPricingEntry('claude-sonnet-4.6')).toMatchObject({
+        inputPerM: 3,
+        outputPerM: 15
+      });
+      expect(db.getPricingFetchedAt()).toBe(0);
+    });
+  });
+
   // ── parsePricingYaml ────────────────────────────────────────────────────────
   describe('parsePricingYaml', () => {
     const sampleYaml = `
