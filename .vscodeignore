@@ -1,5 +1,6 @@
 .agents/**
 .github/**
+.copilot-uncommitted.md
 .vscode/**
 src/**
 test/**

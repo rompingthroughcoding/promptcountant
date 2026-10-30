@@ -351,6 +351,12 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       font-size: 0.9em;
       flex: 0 0 auto;
     }
+    .row .modified-age {
+      margin-left: 8px;
+      color: var(--vscode-descriptionForeground);
+      font-size: 0.9em;
+      flex: 0 0 auto;
+    }
     .row .cost {
       margin-left: auto;
       padding-left: 8px;
@@ -461,6 +467,33 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
         : ['Session ID: ' + session.sessionId];
     }
 
+    function formatModifiedAge(timestamp, now) {
+      const seconds = Math.round(Math.max(0, now - timestamp) / 1000);
+      if (seconds < 30) return 'now';
+      const units = [
+        [60, 1, 'sec', 'secs'],
+        [3600, 60, 'min', 'mins'],
+        [86400, 3600, 'hr', 'hrs'],
+        [604800, 86400, 'day', 'days'],
+        [2592000, 604800, 'wk', 'wks'],
+        [31536000, 2592000, 'mo', 'mos'],
+        [Infinity, 31536000, 'yr', 'yrs']
+      ];
+      for (const [limit, divisor, singular, plural] of units) {
+        if (seconds < limit) {
+          const value = Math.round(seconds / divisor);
+          return value + ' ' + (value === 1 ? singular : plural) + ' ago';
+        }
+      }
+    }
+
+    function updateModifiedAges() {
+      const now = Date.now();
+      for (const element of document.querySelectorAll('.modified-age')) {
+        element.textContent = formatModifiedAge(Number(element.dataset.updatedAt), now);
+      }
+    }
+
     function render() {
       // Update the persistent scan-status banner (shown whenever a scan is running,
       // regardless of whether the tree has data).
@@ -533,6 +566,11 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
           if (expanded) {
             for (const s of visibleSessions) {
               const turnsLabel = s.totalTurns + ' turn' + (s.totalTurns === 1 ? '' : 's');
+              const modifiedAge = Number.isFinite(s.updatedAt) && Math.abs(s.updatedAt) <= 8640000000000000
+                ? '<span class="modified-age" data-updated-at="' + s.updatedAt + '" title="' +
+                    escapeHtml('Last modified: ' + new Date(s.updatedAt).toLocaleString()) + '">' +
+                    formatModifiedAge(s.updatedAt, Date.now()) + '</span>'
+                : '';
               const pinIndicator = s.isPinned
                 ? '<span class="pin-indicator" title="Pinned in VS Code Chat" aria-label="Pinned">📌</span>'
                 : '';
@@ -547,6 +585,7 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
                   '<span class="label">' + escapeHtml(s.displayName) + '</span>' +
                   pinIndicator +
                   '<span class="desc">' + escapeHtml(turnsLabel) + '</span>' +
+                  modifiedAge +
                   (s.costLabel ? '<span class="cost">' + escapeHtml(s.costLabel) + '</span>' : '') +
                 '</div>'
               );
@@ -737,6 +776,11 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
         persist();
         render();
       }
+    });
+
+    setInterval(updateModifiedAges, 30000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) updateModifiedAges();
     });
 
     vscode.postMessage({ type: 'ready' });
