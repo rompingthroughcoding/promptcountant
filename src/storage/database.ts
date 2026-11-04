@@ -275,6 +275,11 @@ export class PromptAnalyzerDb {
               COALESCE(${SESSION_FILE_LAST_MODIFIED_SQL}, s.updated_at, s.created_at) AS updated_at,
               s.chat_sessions_path,
               s.telemetry_disabled,
+              GROUP_CONCAT(DISTINCT CASE
+                WHEN instr(t.request_id, ':') > 0
+                 AND substr(t.request_id, 1, instr(t.request_id, ':') - 1) <> s.session_id
+                THEN substr(t.request_id, 1, instr(t.request_id, ':') - 1)
+              END) AS cli_session_ids,
               COUNT(t.id)           AS total_turns,
               SUM(t.estimated_cost) AS total_cost
        FROM sessions s

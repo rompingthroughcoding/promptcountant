@@ -137,6 +137,26 @@ describe('PromptAnalyzerDb', () => {
       expect(results[0].session_id).toBe('sess-abc');
     });
 
+    it('returns all related CLI session ids from turn request IDs', () => {
+      db.upsertSession({ ...session, sessionId: 'host-456' });
+      db.upsertTurns(['sdk-default', 'sdk-peer'].map((sdkSessionId, index) => ({
+        requestId: `${sdkSessionId}:event-${index}:model`,
+        sessionId: 'host-456',
+        timestamp: index,
+        modelId: 'copilot/model',
+        completionTokens: 1,
+        estimatedPromptTokens: 1,
+        cacheEligibleTokens: 0,
+        elapsedMs: 1,
+        messageText: '',
+        isCompleted: true,
+        estimatedCost: 0
+      })));
+
+      const result = db.getSessions('ws1')[0];
+      expect(result.cli_session_ids?.split(',').sort()).toEqual(['sdk-default', 'sdk-peer']);
+    });
+
     it('returns all sessions when no filter', () => {
       db.upsertSession(session);
       db.upsertSession({ ...session, sessionId: 'sess-2', displayName: 'Another' });

@@ -33,6 +33,7 @@ interface SessionPayload {
   isPinned: boolean;
   /** Copilot CLI session id for agent-host sessions; null for regular chats. */
   cliSessionId: string | null;
+  additionalCliSessionIds: string[];
 }
 
 interface IncomingMessage {
@@ -202,16 +203,21 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       costLabel: workspaceCost > 0 ? `$${workspaceCost.toFixed(2)}` : '',
       cost: workspaceCost,
       sessions: sortSessionsByPinAndRecency(
-        sessions.map(s => ({
-          sessionId: s.session_id,
-          displayName: s.display_name,
-          chatSessionsPath: s.chat_sessions_path,
-          totalTurns: s.total_turns,
-          costLabel: s.total_cost != null ? `$${s.total_cost.toFixed(2)}` : '',
-          updatedAt: s.updated_at,
-          isPinned: pinnedSessionIds.has(s.session_id),
-          cliSessionId: cliSessionIdFromChatPath(s.chat_sessions_path)
-        })),
+        sessions.map(s => {
+          const cliSessionId = cliSessionIdFromChatPath(s.chat_sessions_path);
+          const additionalCliSessionIds = [...new Set((s.cli_session_ids ?? '').split(',').filter(id => id && id !== cliSessionId))];
+          return {
+            sessionId: s.session_id,
+            displayName: s.display_name,
+            chatSessionsPath: s.chat_sessions_path,
+            totalTurns: s.total_turns,
+            costLabel: s.total_cost != null ? `$${s.total_cost.toFixed(2)}` : '',
+            updatedAt: s.updated_at,
+            isPinned: pinnedSessionIds.has(s.session_id),
+            cliSessionId,
+            additionalCliSessionIds
+          };
+        }),
         pinnedSessionIds
       )
     };
@@ -457,13 +463,18 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
         session.displayName.toLowerCase().includes(f) ||
         session.sessionId.toLowerCase().includes(f) ||
         (session.cliSessionId || '').toLowerCase().includes(f) ||
+        (session.additionalCliSessionIds || []).some(id => id.toLowerCase().includes(f)) ||
         workspace.displayName.toLowerCase().includes(f)
       );
     }
 
     function sessionIdLines(session) {
-      return session.cliSessionId
-        ? ['Agent-host session ID: ' + session.sessionId, 'Copilot CLI session ID: ' + session.cliSessionId]
+      const cliSessionIds = [session.cliSessionId, ...(session.additionalCliSessionIds || [])]
+        .filter(id => typeof id === 'string' && id.length > 0);
+      return cliSessionIds.length > 0
+        ? ['Agent-host session ID: ' + session.sessionId].concat(
+          cliSessionIds.map(id => 'Copilot CLI session ID: ' + id)
+        )
         : ['Session ID: ' + session.sessionId];
     }
 

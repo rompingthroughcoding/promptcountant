@@ -80,6 +80,7 @@ export interface DbSession {
   total_cost: number | null;
   chat_sessions_path: string;
   telemetry_disabled: number;
+  cli_session_ids: string | null;
 }
 
 export interface DbTurn {

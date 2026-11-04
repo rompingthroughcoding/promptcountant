@@ -9,12 +9,15 @@ function createSidebar() {
   const script = html.match(/<script>([\s\S]*?)<\/script>/)![1];
   const elements = new Map<string, any>();
   const listeners: Record<string, (event?: any) => void> = {};
+  const elementListeners: Record<string, (event?: any) => void> = {};
   let ageElements: { dataset: { updatedAt: string }; textContent: string }[] = [];
   let treeWrites = 0;
   let treeHtml = '';
   for (const id of ['tree', 'scan-status', 'scan-status-text', 'ctx-menu', 'filter', 'filter-clear']) {
     elements.set(id, {
-      addEventListener: jest.fn(),
+      addEventListener: (type: string, listener: (event?: any) => void) => {
+        elementListeners[`${id}:${type}`] = listener;
+      },
       removeAttribute: jest.fn(),
       setAttribute: jest.fn(),
       classList: { toggle: jest.fn() },
@@ -38,8 +41,12 @@ function createSidebar() {
     addEventListener: (type: string, listener: () => void) => { listeners[type] = listener; }
   };
   const postMessage = jest.fn();
+  const loadSessions = (sessions: unknown[]) => listeners.message({ data: {
+    type: 'data',
+    workspaces: [{ hash: 'workspace', displayName: 'Workspace', sessions }]
+  } });
   vm.runInNewContext(script, {
-    acquireVsCodeApi: () => ({ getState: () => ({ expanded: ['workspace'] }), postMessage }),
+    acquireVsCodeApi: () => ({ getState: () => ({ expanded: ['workspace'] }), setState: jest.fn(), postMessage }),
     document,
     window: {
       addEventListener: (type: string, listener: () => void) => { listeners[type] = listener; }
@@ -50,15 +57,15 @@ function createSidebar() {
     clearTimeout
   });
   return {
-    load: (timestamps: unknown[]) => listeners.message({ data: {
-      type: 'data',
-      workspaces: [{
-        hash: 'workspace', displayName: 'Workspace', sessions: timestamps.map((updatedAt, index) => ({
+    load: (timestamps: unknown[]) => loadSessions(timestamps.map((updatedAt, index) => ({
           sessionId: String(index), displayName: 'Chat', chatSessionsPath: '/chats',
           totalTurns: 1, updatedAt
-        }))
-      }]
-    } }),
+        }))),
+    loadSessions,
+    search: (value: string) => {
+      elements.get('filter').value = value;
+      elementListeners['filter:input']();
+    },
     ages: () => ageElements.map(element => element.textContent),
     html: () => treeHtml,
     treeWrites: () => treeWrites,
@@ -66,6 +73,30 @@ function createSidebar() {
     postMessage
   };
 }
+
+describe('sidebar session ID filter', () => {
+  afterEach(() => jest.useRealTimers());
+
+  it('finds an agent-host session by a secondary Copilot CLI session ID', () => {
+    jest.useFakeTimers();
+    const sidebar = createSidebar();
+    sidebar.loadSessions([{
+      sessionId: 'host-456',
+      displayName: 'Agent-host session',
+      chatSessionsPath: '/home/user/.copilot/session-state/sdk-default',
+      cliSessionId: 'sdk-default',
+      additionalCliSessionIds: ['sdk-peer'],
+      totalTurns: 2,
+      updatedAt: Date.UTC(2026, 9, 29, 16)
+    }]);
+
+    sidebar.search('SDK-PEER');
+    jest.advanceTimersByTime(120);
+
+    expect(sidebar.html()).toContain('data-session="host-456"');
+    expect(sidebar.html()).toContain('Copilot CLI session ID: sdk-peer');
+  });
+});
 
 describe('sidebar last-modified age', () => {
   const now = Date.UTC(2026, 9, 29, 16);
