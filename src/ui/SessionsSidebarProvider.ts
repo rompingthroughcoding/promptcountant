@@ -4,6 +4,8 @@ import { DbWorkspace, DbSession, ReportScope } from '../types';
 import { sortSessionsByPinAndRecency, sortWorkspacesByPinnedSession } from './sessionOrdering';
 import { NativePinReader } from '../providers/copilot/nativePins';
 import { cliSessionIdFromChatPath } from '../providers/copilot/agentHostSessions';
+import { loadSessionFileInventory, SessionFile } from '../providers/copilot/sessionFiles';
+import { openChatSession, openSessionFile } from './sessionFileActions';
 
 // VS Code flushes workspace storage lazily, so pin changes land on disk
 // some time after the click; polling a few cached stat calls picks them up.
@@ -44,6 +46,8 @@ interface IncomingMessage {
   workspaceHash?: string;
   text?: string;
   label?: string;
+  requestId?: string;
+  fileIndex?: number;
 }
 
 /**
@@ -64,6 +68,7 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
   private _view: vscode.WebviewView | undefined;
   private _lastStatus: string | null = null;
   private _pinSignature = '';
+  private _fileRequests = new Map<string, { requestId: string; version: string; files?: SessionFile[] }>();
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -90,10 +95,27 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
         this.postData();
       }
     }, NATIVE_PIN_POLL_MS);
-    webviewView.onDidDispose(() => clearInterval(pinPoll));
+    webviewView.onDidDispose(() => {
+      clearInterval(pinPoll);
+      this._fileRequests.clear();
+      if (this._view === webviewView) this._view = undefined;
+    });
 
     webviewView.webview.onDidReceiveMessage((msg: IncomingMessage) => {
       switch (msg.type) {
+        case 'loadSessionFiles':
+          if (msg.sessionId && msg.requestId) void this.sendSessionFiles(msg.sessionId, msg.requestId);
+          break;
+        case 'openSessionFile': {
+          const cached = msg.sessionId ? this._fileRequests.get(msg.sessionId) : undefined;
+          const session = msg.sessionId ? this.db.getSessions().find(session => session.session_id === msg.sessionId) : undefined;
+          if (session && cached?.files && cached.requestId === msg.requestId &&
+              cached.version === this.sessionFileVersion(session) && Number.isInteger(msg.fileIndex)) {
+            const file = cached.files[msg.fileIndex!];
+            if (file) void openSessionFile(file);
+          }
+          break;
+        }
         case 'ready':
           // Reload from disk before posting — the worker may have completed
           // while _view was null (sidebar not yet open), so the in-memory DB
@@ -114,6 +136,11 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
             this.handlers.onOpenSession(msg.sessionId, msg.chatSessionsPath);
           }
           break;
+        case 'openChat': {
+          const session = msg.sessionId ? this.db.getSessions().find(item => item.session_id === msg.sessionId) : undefined;
+          if (session) void openChatSession(session.session_id, !!cliSessionIdFromChatPath(session.chat_sessions_path));
+          break;
+        }
         case 'openInExplorer':
           this.handlers.onOpenInExplorer(msg.workspacePath ?? null);
           break;
@@ -179,6 +206,29 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
     const changed = signature !== this._pinSignature;
     this._pinSignature = signature;
     return { pinnedSessionIds, changed };
+  }
+
+  private sessionFileVersion(session: DbSession): string {
+    return JSON.stringify([session.chat_sessions_path, session.updated_at, session.cli_session_ids]);
+  }
+
+  private async sendSessionFiles(sessionId: string, requestId: string): Promise<void> {
+    const session = this.db.getSessions().find(session => session.session_id === sessionId);
+    if (!session) return;
+    const request = { requestId, version: this.sessionFileVersion(session), files: undefined as SessionFile[] | undefined };
+    this._fileRequests.set(sessionId, request);
+    try {
+      const workspace = this.db.getWorkspaces().find(workspace => workspace.hash === session.workspace_hash);
+      const files = await loadSessionFileInventory(
+        sessionId, session.chat_sessions_path, workspace?.workspace_path ?? null, session.cli_session_ids
+      );
+      if (this._fileRequests.get(sessionId) !== request) return;
+      request.files = files;
+      await this._view?.webview.postMessage({ type: 'sessionFiles', sessionId, requestId, files });
+    } catch (error) {
+      if (this._fileRequests.get(sessionId) !== request) return;
+      await this._view?.webview.postMessage({ type: 'sessionFiles', sessionId, requestId, error: `Could not load files: ${(error as Error).message}` });
+    }
   }
 
   private toWorkspacePayload(
@@ -370,9 +420,32 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       font-size: 0.9em;
       flex: 0 0 auto;
     }
+    .file-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      flex: 0 0 auto;
+      margin-left: 8px;
+      padding: 1px 4px;
+      border: 0;
+      border-radius: 2px;
+      background: transparent;
+      color: var(--vscode-descriptionForeground);
+      font: inherit;
+      cursor: pointer;
+      line-height: 18px;
+    }
+    .file-toggle:hover { background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground)); color: var(--vscode-foreground); }
+    .file-toggle:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+    .file-toggle .file-count { font-size: 0.9em; }
     .level-0 { padding-left: 6px; }
     .level-1 { padding-left: 18px; }
     .level-2 { padding-left: 36px; }
+    .level-3 { padding-left: 54px; }
+    .level-4 { padding-left: 72px; }
+    .file-row { min-height: 22px; }
+    .file-row .label { min-width: 0; }
+    .row[tabindex]:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 
     .empty-msg {
       padding: 10px 14px;
@@ -427,6 +500,9 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       totalCost: 0,
       expanded: new Set(), // workspace hashes the user has explicitly opened
       providerExpanded: true, // Copilot root: starts expanded
+      filesExpanded: new Set(),
+      sessionFiles: new Map(),
+      fileRequestId: 0,
       filter: '',
       status: ''
     };
@@ -435,6 +511,7 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
     const prev = vscode.getState();
     if (prev) {
       if (Array.isArray(prev.expanded)) state.expanded = new Set(prev.expanded);
+      if (Array.isArray(prev.filesExpanded)) state.filesExpanded = new Set(prev.filesExpanded);
       if (typeof prev.providerExpanded === 'boolean') state.providerExpanded = prev.providerExpanded;
       if (typeof prev.filter === 'string') state.filter = prev.filter;
     }
@@ -442,6 +519,7 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
     function persist() {
       vscode.setState({
         expanded: Array.from(state.expanded),
+        filesExpanded: Array.from(state.filesExpanded),
         providerExpanded: state.providerExpanded,
         filter: state.filter
       });
@@ -598,8 +676,34 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
                   '<span class="desc">' + escapeHtml(turnsLabel) + '</span>' +
                   modifiedAge +
                   (s.costLabel ? '<span class="cost">' + escapeHtml(s.costLabel) + '</span>' : '') +
+                  '<button type="button" class="file-toggle" data-action="toggle-files" data-session="' + escapeHtml(s.sessionId) + '" ' +
+                    'aria-expanded="' + state.filesExpanded.has(s.sessionId) + '" aria-label="' +
+                    escapeHtml((state.filesExpanded.has(s.sessionId) ? 'Hide' : 'Show') + ' session files' +
+                      (state.sessionFiles.get(s.sessionId)?.files ? ' (' + state.sessionFiles.get(s.sessionId).files.length + ')' : '')) + '" title="' +
+                    escapeHtml((state.filesExpanded.has(s.sessionId) ? 'Hide' : 'Show') + ' session files' +
+                      (state.sessionFiles.get(s.sessionId)?.files ? ' (' + state.sessionFiles.get(s.sessionId).files.length + ')' : '')) + '">' +
+                    '<span aria-hidden="true">' + (state.filesExpanded.has(s.sessionId) ? '&#9660;' : '&#9654;') + '</span>' +
+                    '<span aria-hidden="true">📁</span>' +
+                    (state.sessionFiles.get(s.sessionId)?.files ? '<span class="file-count">' + state.sessionFiles.get(s.sessionId).files.length + '</span>' : '') +
+                  '</button>' +
                 '</div>'
               );
+              const filesExpanded = state.filesExpanded.has(s.sessionId);
+              const fileState = state.sessionFiles.get(s.sessionId);
+              if (filesExpanded) {
+                if (!fileState || fileState.loading || fileState.error || !fileState.files.length) {
+                  out.push('<div class="row level-3"><span class="desc" role="status">' +
+                    escapeHtml(fileState && fileState.error ? fileState.error : fileState && !fileState.loading ? 'No file references recorded.' : 'Loading files...') + '</span></div>');
+                } else {
+                  fileState.files.forEach((file, index) => {
+                    const name = file.path.split(/[\\\\/]/).pop();
+                    out.push('<div class="row level-3 file-row" data-action="open-file" data-session="' + escapeHtml(s.sessionId) + '" ' +
+                      'data-file-index="' + index + '" role="button" tabindex="0" title="' + escapeHtml(file.path) + '">' +
+                      '<span class="label">' + escapeHtml(name) + '</span>' +
+                      '<span class="desc">' + (file.edited ? 'Edited' : 'Referenced') + '</span></div>');
+                  });
+                }
+              }
             }
           }
         }
@@ -610,7 +714,25 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
 
     // ── Events ───────────────────────────────────────────────────────────────
     const tree = document.getElementById('tree');
+    function requestSessionFiles(sessionId) {
+      const requestId = String(++state.fileRequestId);
+      state.sessionFiles.set(sessionId, { loading: true, requestId: requestId });
+      vscode.postMessage({ type: 'loadSessionFiles', sessionId: sessionId, requestId: requestId });
+    }
     tree.addEventListener('click', e => {
+      const filesButton = e.target.closest('button[data-action="toggle-files"]');
+      if (filesButton) {
+        const sessionId = filesButton.dataset.session;
+        if (state.filesExpanded.has(sessionId)) state.filesExpanded.delete(sessionId);
+        else {
+          state.filesExpanded.add(sessionId);
+          const files = state.sessionFiles.get(sessionId);
+          if (!files || files.error) requestSessionFiles(sessionId);
+        }
+        persist();
+        render();
+        return;
+      }
       const row = e.target.closest('.row');
       if (!row) return;
       const action = row.dataset.action;
@@ -624,12 +746,25 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
         else state.expanded.add(h);
         persist();
         render();
+      } else if (action === 'open-file') {
+        const fileState = state.sessionFiles.get(row.dataset.session);
+        if (fileState && !fileState.loading && !fileState.error) vscode.postMessage({
+          type: 'openSessionFile', sessionId: row.dataset.session,
+          fileIndex: Number(row.dataset.fileIndex), requestId: fileState.requestId
+        });
       } else if (action === 'open-session') {
         vscode.postMessage({
           type: 'openSession',
           sessionId: row.dataset.session,
           chatSessionsPath: row.dataset.chatPath
         });
+      }
+    });
+    tree.addEventListener('keydown', e => {
+      const row = e.target.closest('[data-action="open-file"]');
+      if (row && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        row.click();
       }
     });
 
@@ -691,6 +826,10 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
               'data-chat-path="' + escapeHtml(chatPath) + '">' +
             'Details View' +
           '</div>' +
+          '<div class="ctx-menu-item' + (disabled ? ' disabled' : '') + '" data-cmd="openChat" ' +
+              'data-session="' + escapeHtml(sessId) + '">' +
+            'Open in Chat' +
+          '</div>' +
           '<div class="ctx-menu-item' + (disabled ? ' disabled' : '') + '" data-cmd="revealSessionFile" ' +
               'data-session="' + escapeHtml(sessId) + '" ' +
               'data-chat-path="' + escapeHtml(chatPath) + '">' +
@@ -721,6 +860,8 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
           sessionId: item.dataset.session,
           chatSessionsPath: item.dataset.chatPath
         });
+      } else if (cmd === 'openChat') {
+        vscode.postMessage({ type: 'openChat', sessionId: item.dataset.session });
       } else if (cmd === 'revealSessionFile') {
         vscode.postMessage({
           type: 'revealSessionFile',
@@ -776,14 +917,28 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
     window.addEventListener('message', evt => {
       const msg = evt.data;
       if (msg.type === 'data') {
+        const previousSessions = new Map(state.data.flatMap(ws => ws.sessions.map(session => [session.sessionId, session])));
         state.data = msg.workspaces || [];
+        for (const ws of state.data) for (const session of ws.sessions) {
+          const previous = previousSessions.get(session.sessionId);
+          if (!previous || previous.updatedAt !== session.updatedAt || previous.chatSessionsPath !== session.chatSessionsPath) {
+            state.sessionFiles.delete(session.sessionId);
+          }
+          if (state.filesExpanded.has(session.sessionId) && !state.sessionFiles.has(session.sessionId)) requestSessionFiles(session.sessionId);
+        }
         state.totalCost = msg.totalCost || 0;
+        render();
+      } else if (msg.type === 'sessionFiles') {
+        const current = state.sessionFiles.get(msg.sessionId);
+        if (!current || current.requestId !== msg.requestId) return;
+        state.sessionFiles.set(msg.sessionId, { files: msg.files || [], error: msg.error, requestId: msg.requestId });
         render();
       } else if (msg.type === 'status') {
         state.status = msg.message || '';
         render();
       } else if (msg.type === 'collapseAll') {
         state.expanded.clear();
+        state.filesExpanded.clear();
         persist();
         render();
       }

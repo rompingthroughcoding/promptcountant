@@ -14,6 +14,13 @@
 			"presentation": {
 				"reveal": "never"
 			}
+		},
+		{
+			"label": "Restart VS Code Extension Host",
+			"type": "shell",
+			"command": "echo ${command:workbench.action.restartExtensionHost}",
+			"detail": "Restarts extensions in this window without reloading the window.",
+			"problemMatcher": []
 		}
 	]
 }

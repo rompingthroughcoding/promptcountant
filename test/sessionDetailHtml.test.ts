@@ -1,9 +1,11 @@
 import { buildSessionDetailHtml } from '../src/ui/sessionDetailHtml';
 import { DbSession, DbTurn } from '../src/types';
+import { runInNewContext } from 'vm';
 
 function makeSession(over: Partial<DbSession> = {}): DbSession {
   return {
     telemetry_disabled: 0,
+    cli_session_ids: null,
     session_id: 'sess-1',
     workspace_hash: 'hash-1',
     display_name: 'My Session',
@@ -36,12 +38,72 @@ function makeTurn(over: Partial<DbTurn> = {}): DbTurn {
 describe('buildSessionDetailHtml', () => {
   const NONCE = 'TESTNONCE';
 
+  it('loads session file chips and sends only a file index when opening them', () => {
+    const html = buildSessionDetailHtml({
+      session: makeSession(), turns: [], chatSessionsPath: '/tmp', workspacePath: null, nonce: NONCE
+    });
+    expect(html).toContain('id="session-files-list"');
+    expect(html).toContain("type: 'loadSessionFiles', sessionId: sessionId");
+    expect(html).toContain("type: 'openSessionFile', sessionId: sessionId, fileIndex: index");
+    expect(html).toContain('label.textContent = name');
+    expect(html).toContain('button.title = file.path');
+    expect(html).toContain('No file references recorded.');
+  });
+
+  it('executes the webview script to render and open file chips safely', () => {
+    const html = buildSessionDetailHtml({
+      session: makeSession(), turns: [], chatSessionsPath: '/tmp', workspacePath: null,
+      chatLink: 'vscode://smaglio81.promptcountant/openChat?sessionId=sess-1', nonce: NONCE
+    });
+    const postMessage = jest.fn();
+    const makeElement = () => ({
+      children: [] as unknown[], dataset: {} as Record<string, string>, textContent: '', title: '',
+      attributes: {} as Record<string, string>,
+      listeners: {} as Record<string, (event?: { preventDefault: () => void }) => void>,
+      append(...children: unknown[]) { this.children.push(...children); },
+      appendChild(child: unknown) { this.children.push(child); },
+      replaceChildren() { this.children = []; },
+      setAttribute(key: string, value: string) { this.attributes[key] = value; },
+      addEventListener(type: string, listener: (event?: { preventDefault: () => void }) => void) { this.listeners[type] = listener; }
+    });
+    const list = makeElement();
+    const status = makeElement();
+    const openChat = makeElement();
+    let receive!: (event: unknown) => void;
+    runInNewContext(html.match(/<script nonce="TESTNONCE">([\s\S]*?)<\/script>/)![1], {
+      acquireVsCodeApi: () => ({ postMessage }),
+      document: {
+        getElementById: (id: string) => id === 'session-files-list' ? list : id === 'session-files-status' ? status : id === 'open-in-chat' ? openChat : null,
+        createElement: makeElement
+      },
+      window: { addEventListener: (_type: string, listener: typeof receive) => { receive = listener; } }
+    });
+    expect(postMessage).toHaveBeenCalledWith({ type: 'loadSessionFiles', sessionId: 'sess-1' });
+    const preventDefault = jest.fn();
+    openChat.listeners.click({ preventDefault });
+    expect(preventDefault).toHaveBeenCalled();
+    expect(postMessage).toHaveBeenLastCalledWith({ type: 'openChatLink', sessionId: 'sess-1' });
+    receive({ data: { type: 'sessionFiles', files: [{ path: 'C:/work/<report>.html', edited: true }] } });
+    const button = list.children[0] as ReturnType<typeof makeElement>;
+    expect(button.title).toBe('C:/work/<report>.html');
+    expect(button.dataset.edited).toBe('true');
+    expect((button.children[0] as ReturnType<typeof makeElement>).textContent).toBe('<report>.html');
+    button.listeners.click();
+    expect(postMessage).toHaveBeenLastCalledWith({ type: 'openSessionFile', sessionId: 'sess-1', fileIndex: 0 });
+    receive({ data: { type: 'sessionFiles', files: [] } });
+    expect(list.children).toHaveLength(0);
+    expect(status.textContent).toBe('No file references recorded.');
+    receive({ data: { type: 'sessionFiles', error: 'Could not load session files' } });
+    expect(status.textContent).toBe('Could not load session files');
+  });
+
   it('renders a well-formed HTML document with the title and meta', () => {
     const html = buildSessionDetailHtml({
       session: makeSession({ display_name: 'Greeting test' }),
       turns: [makeTurn()],
       chatSessionsPath: '/tmp/chatSessions',
       workspacePath: 'D:/code/myproj',
+      chatLink: 'vscode://smaglio81.promptcountant/openChat?sessionId=sess-1',
       nonce: NONCE
     });
 
@@ -53,8 +115,10 @@ describe('buildSessionDetailHtml', () => {
     // Open in Explorer button enabled when workspace path is provided
     expect(html).toMatch(/<button id="open-in-explorer"\s+title=/);
     expect(html).not.toMatch(/<button id="open-in-explorer"\s+disabled/);
-    // Open in Code button rendered alongside it
+    expect(html).toContain('<a id="open-in-chat" href="vscode://smaglio81.promptcountant/openChat?sessionId=sess-1"');
+    // Raw log remains available as a separate action.
     expect(html).toMatch(/<button id="open-in-code"\s+title=/);
+    expect(html).toContain('>Open in Code</button>');
     expect(html).not.toMatch(/<button id="open-in-code"\s+disabled/);
   });
 
@@ -77,11 +141,13 @@ describe('buildSessionDetailHtml', () => {
       turns: [],
       chatSessionsPath: '/home/me/.copilot/session-state/cli-789',
       workspacePath: null,
+      chatLink: 'vscode://smaglio81.promptcountant/openChat?sessionId=host-456&kind=agent-host',
       nonce: NONCE
     });
 
     expect(html).toContain('Agent-host session ID: <code class="session-id">host-456</code>');
     expect(html).toContain('Copilot CLI session ID: <code class="session-id">cli-789</code>');
+    expect(html).toContain('href="vscode://smaglio81.promptcountant/openChat?sessionId=host-456&amp;kind=agent-host"');
   });
 
   it('omits the session ID line when no session is loaded', () => {
@@ -96,7 +162,7 @@ describe('buildSessionDetailHtml', () => {
     expect(html).not.toContain('class="meta session-ids"');
   });
 
-  it('keeps the Open in Code button enabled even when no workspace path is known (opens the .jsonl file)', () => {
+  it('keeps the Open in Code button enabled even when no workspace path is known', () => {
     const html = buildSessionDetailHtml({
       session: makeSession(),
       turns: [makeTurn()],

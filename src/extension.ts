@@ -6,6 +6,7 @@ import { WorkerBridge } from './workers/workerBridge';
 import { SessionsSidebarProvider } from './ui/SessionsSidebarProvider';
 import { SessionDetailPanel } from './ui/SessionDetailPanel';
 import { ReportPanel } from './ui/ReportPanel';
+import { registerChatUriHandler } from './ui/sessionFileActions';
 import { getWorkspaceStoragePathFromGlobal, allWorkspaceStoragePaths } from './utils/pathUtils';
 import { resolveSessionFilePath } from './providers/copilot/chatSessionsParser';
 import { NativePinReader } from './providers/copilot/nativePins';
@@ -19,6 +20,7 @@ let output: vscode.OutputChannel | undefined;
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   output = vscode.window.createOutputChannel('Promptcountant');
   context.subscriptions.push(output);
+  context.subscriptions.push(registerChatUriHandler());
   output.appendLine(`[activate] Promptcountant starting at ${new Date().toISOString()}`);
 
   // Ensure global storage directory exists (VS Code may not create it until first write)

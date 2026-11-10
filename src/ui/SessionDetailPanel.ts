@@ -3,6 +3,9 @@ import { PromptAnalyzerDb } from '../storage/database';
 import { parseChatSessionFile, resolveSessionFilePath } from '../providers/copilot/chatSessionsParser';
 import { buildSessionDetailHtml } from './sessionDetailHtml';
 import { TurnInfo } from '../types';
+import { loadSessionFileInventory, SessionFile } from '../providers/copilot/sessionFiles';
+import { cliSessionIdFromChatPath } from '../providers/copilot/agentHostSessions';
+import { buildChatDeepLink, openChatSession, openSessionFile } from './sessionFileActions';
 
 /**
  * A single reusable webview panel that renders the per-session breakdown.
@@ -16,6 +19,10 @@ export class SessionDetailPanel {
   private _lastSessionId: string | null = null;
   private _lastChatSessionsPath: string | null = null;
   private _parsedTurnsCache: { sessionId: string; turns: TurnInfo[] } | null = null;
+  private _sessionFiles: SessionFile[] = [];
+  private _workspacePath: string | null = null;
+  private _cliSessionIds: string | null = null;
+  private _loadVersion = 0;
 
   private constructor(
     _extensionUri: vscode.Uri,
@@ -37,6 +44,7 @@ export class SessionDetailPanel {
         sessionId?: string;
         chatSessionsPath?: string;
         workspacePath?: string | null;
+        fileIndex?: number;
       }) => {
         if (
           message.type === 'loadTurnDetail' &&
@@ -45,6 +53,12 @@ export class SessionDetailPanel {
           message.chatSessionsPath
         ) {
           this._sendTurnDetail(message.sessionId, message.requestId, message.chatSessionsPath);
+        } else if (message.type === 'loadSessionFiles' && message.sessionId === this._lastSessionId) {
+          void this._sendSessionFiles();
+        } else if (message.type === 'openSessionFile' && message.sessionId === this._lastSessionId && Number.isInteger(message.fileIndex)) {
+          void this._openSessionFile(message.fileIndex!);
+        } else if (message.type === 'openChatLink' && message.sessionId === this._lastSessionId) {
+          void openChatSession(message.sessionId, !!cliSessionIdFromChatPath(this._lastChatSessionsPath));
         } else if (message.type === 'openInExplorer') {
           this._openInExplorer(message.workspacePath ?? null);
         } else if (message.type === 'openInCode') {
@@ -74,6 +88,10 @@ export class SessionDetailPanel {
     this._lastSessionId = sessionId;
     this._lastChatSessionsPath = chatSessionsPath;
     this._parsedTurnsCache = null;
+    this._sessionFiles = [];
+    this._workspacePath = null;
+    this._cliSessionIds = null;
+    this._loadVersion++;
     try {
       const sessions = this.db.getSessions();
       const session = sessions.find(s => s.session_id === sessionId) ?? null;
@@ -87,11 +105,14 @@ export class SessionDetailPanel {
       }
 
       this._panel.title = session?.display_name ?? 'Session Detail';
+      this._workspacePath = workspacePath;
+      this._cliSessionIds = session?.cli_session_ids ?? null;
       this._panel.webview.html = buildSessionDetailHtml({
         session,
         turns,
         chatSessionsPath,
-        workspacePath
+        workspacePath,
+        chatLink: session ? buildChatDeepLink(sessionId, !!cliSessionIdFromChatPath(chatSessionsPath)) : null
       });
     } catch (err) {
       // Surface load errors so the panel is never silently blank.
@@ -118,6 +139,28 @@ export class SessionDetailPanel {
     const turn = this._parsedTurnsCache.turns.find(t => t.requestId === requestId);
     if (!turn) return;
     this._panel.webview.postMessage({ type: 'turnDetail', data: turn });
+  }
+
+  private async _sendSessionFiles(): Promise<void> {
+    const version = this._loadVersion;
+    if (!this._lastSessionId || !this._lastChatSessionsPath) return;
+    try {
+      const files = await loadSessionFileInventory(
+        this._lastSessionId, this._lastChatSessionsPath, this._workspacePath, this._cliSessionIds
+      );
+      if (version !== this._loadVersion) return;
+      this._sessionFiles = files;
+      await this._panel.webview.postMessage({ type: 'sessionFiles', files });
+    } catch (error) {
+      if (version !== this._loadVersion) return;
+      await this._panel.webview.postMessage({ type: 'sessionFiles', error: `Could not load session files: ${(error as Error).message}` });
+    }
+  }
+
+  private async _openSessionFile(index: number): Promise<void> {
+    const file = this._sessionFiles[index];
+    if (!file) return;
+    await openSessionFile(file);
   }
 
   private async _openInExplorer(workspacePath: string | null): Promise<void> {
@@ -191,6 +234,7 @@ export class SessionDetailPanel {
   }
 
   dispose(): void {
+    this._loadVersion++;
     SessionDetailPanel._current = undefined;
     this._panel.dispose();
     for (const d of this._disposables) d.dispose();

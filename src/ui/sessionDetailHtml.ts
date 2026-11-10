@@ -13,6 +13,7 @@ export interface SessionDetailHtmlInput {
   turns: DbTurn[];
   chatSessionsPath: string;
   workspacePath: string | null;
+  chatLink?: string | null;
   /** Optional override for deterministic testing. */
   nonce?: string;
 }
@@ -33,6 +34,9 @@ export function buildSessionDetailHtml(input: SessionDetailHtmlInput): string {
           ? `${idHtml('Agent-host session ID', sessionId)} &nbsp;&middot;&nbsp; ${idHtml('Copilot CLI session ID', cliSessionId)}`
           : idHtml('Session ID', sessionId)
       }</div>`;
+  const openChatLink = sessionId && chatSessionsPath && input.chatLink
+    ? `<a id="open-in-chat" href="${escapeHtml(input.chatLink)}" title="Open this conversation in VS Code Chat">Open in Chat</a>`
+    : '';
   
   const totalCost = session?.total_cost != null ? `$${session.total_cost.toFixed(2)}` : 'N/A';
   const totalCredits = session?.total_cost != null ? String(Math.round(session.total_cost / 0.01)) : 'N/A';
@@ -73,7 +77,7 @@ export function buildSessionDetailHtml(input: SessionDetailHtmlInput): string {
     }
     .header-bar .title-block { flex: 1 1 auto; min-width: 0; }
     .header-bar .actions { flex: 0 0 auto; padding-top: 4px; display: flex; gap: 6px; }
-    .header-bar button {
+    .header-bar button, .header-bar .actions a {
       background: var(--vscode-button-secondaryBackground, var(--vscode-button-background));
       color: var(--vscode-button-secondaryForeground, var(--vscode-button-foreground));
       border: 1px solid var(--vscode-button-border, transparent);
@@ -81,8 +85,9 @@ export function buildSessionDetailHtml(input: SessionDetailHtmlInput): string {
       cursor: pointer;
       border-radius: 2px;
       font: inherit;
+      text-decoration: none;
     }
-    .header-bar button:hover:not(:disabled) {
+    .header-bar button:hover:not(:disabled), .header-bar .actions a:hover {
       background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-hoverBackground));
     }
     .header-bar button:disabled { opacity: 0.5; cursor: default; }
@@ -155,6 +160,23 @@ export function buildSessionDetailHtml(input: SessionDetailHtmlInput): string {
     }
     .est-note { font-size: 0.8em; color: var(--vscode-descriptionForeground); margin-top: 8px; }
     .empty-msg { padding: 24px 8px; color: var(--vscode-descriptionForeground); font-style: italic; }
+    .session-files { margin: 16px 0; }
+    .session-files h2 { font-size: 1em; margin: 0 0 8px; }
+    .file-list { display: flex; flex-wrap: wrap; gap: 6px; }
+    .file-chip {
+      display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+      padding: 5px 8px; border-radius: 4px; cursor: pointer; font: inherit;
+      border: 1px solid var(--vscode-panel-border); color: var(--vscode-textLink-foreground);
+      background: var(--vscode-button-secondaryBackground);
+    }
+    .file-chip:hover { background: var(--vscode-button-secondaryHoverBackground); }
+    .file-chip:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+    .file-name { overflow-wrap: anywhere; min-width: 0; text-align: left; }
+    .file-kind { font-size: 0.8em; color: var(--vscode-descriptionForeground); }
+    .file-chip[data-edited="true"] { border-left: 3px solid var(--vscode-gitDecoration-modifiedResourceForeground); }
+    .file-chip[data-extension="html"] { color: var(--vscode-symbolIcon-colorForeground); }
+    .file-chip[data-extension="xlsx"], .file-chip[data-extension="xlsm"] { color: var(--vscode-gitDecoration-addedResourceForeground); }
+    .header-bar { flex-wrap: wrap; }
   </style>
 </head>
 <body>
@@ -165,10 +187,16 @@ export function buildSessionDetailHtml(input: SessionDetailHtmlInput): string {
             ${sessionIdsHtml}
           </div>
     <div class="actions">
+      ${openChatLink}
       <button id="open-in-explorer" ${openDisabledAttr} title="Reveal this session&#39;s .jsonl log in the OS file manager">Open in Explorer</button>
       <button id="open-in-code" ${openCodeDisabledAttr} title="Open this session&#39;s raw .jsonl log in a new editor tab">Open in Code</button>
     </div>
   </div>
+  <section class="session-files" aria-labelledby="session-files-heading">
+    <h2 id="session-files-heading">Files</h2>
+    <div id="session-files-status" class="meta" role="status">Loading files...</div>
+    <div id="session-files-list" class="file-list"></div>
+  </section>
   ${turnCount === 0
     ? '<div class="empty-msg">No turns recorded for this session yet.</div>'
     : `<div class="table-wrapper">
@@ -299,8 +327,44 @@ ${rowsHtml}
         });
       }
 
+      const openChatAnchor = document.getElementById('open-in-chat');
+      if (openChatAnchor) {
+        openChatAnchor.addEventListener('click', function(event) {
+          event.preventDefault();
+          vscode.postMessage({ type: 'openChatLink', sessionId: sessionId });
+        });
+      }
+
       window.addEventListener('message', function(event) {
         const msg = event.data;
+        if (msg && msg.type === 'sessionFiles') {
+          const list = document.getElementById('session-files-list');
+          const status = document.getElementById('session-files-status');
+          list.replaceChildren();
+          const files = Array.isArray(msg.files) ? msg.files : [];
+          status.textContent = msg.error || (files.length ? files.length + ' files' : 'No file references recorded.');
+          files.forEach(function(file, index) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'file-chip';
+            button.dataset.edited = String(file.edited);
+            const name = file.path.split(/[\\\\/]/).pop();
+            button.dataset.extension = name.split('.').pop().toLowerCase();
+            button.title = file.path;
+            button.setAttribute('aria-label', name + ', ' + (file.edited ? 'edited' : 'referenced') + ', open with default app');
+            const label = document.createElement('span');
+            label.className = 'file-name';
+            label.textContent = name;
+            const kind = document.createElement('span');
+            kind.className = 'file-kind';
+            kind.textContent = file.edited ? 'Edited' : 'Referenced';
+            button.append(label, kind);
+            button.addEventListener('click', function() {
+              vscode.postMessage({ type: 'openSessionFile', sessionId: sessionId, fileIndex: index });
+            });
+            list.appendChild(button);
+          });
+        }
         if (msg && msg.type === 'turnDetail') {
           const panel = document.getElementById('detail-panel');
           const content = document.getElementById('detail-content');
@@ -310,6 +374,8 @@ ${rowsHtml}
           }
         }
       });
+      if (sessionId) vscode.postMessage({ type: 'loadSessionFiles', sessionId: sessionId });
+      else document.getElementById('session-files-status').textContent = 'No session loaded.';
     })();
   </script>
 </body>
