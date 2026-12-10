@@ -5,6 +5,9 @@ import { openChatSession, openSessionFile } from '../src/ui/sessionFileActions';
 
 jest.mock('../src/providers/copilot/sessionFiles', () => ({ loadSessionFileInventory: jest.fn() }));
 jest.mock('../src/ui/sessionFileActions', () => ({ openSessionFile: jest.fn(), openChatSession: jest.fn() }));
+jest.mock('worker_threads', () => ({
+  Worker: jest.fn().mockImplementation(() => ({ on: jest.fn(), terminate: jest.fn(), postMessage: jest.fn() }))
+}));
 
 function createSidebar() {
   const provider = new SessionsSidebarProvider(
@@ -18,7 +21,7 @@ function createSidebar() {
   let ageElements: { dataset: { updatedAt: string }; textContent: string }[] = [];
   let treeWrites = 0;
   let treeHtml = '';
-  for (const id of ['tree', 'scan-status', 'scan-status-text', 'ctx-menu', 'filter', 'filter-clear']) {
+  for (const id of ['tree', 'scan-status', 'scan-status-text', 'ctx-menu', 'filter', 'filter-clear', 'unread-filter', 'unread-warning', 'message-filter', 'message-warning']) {
     elements.set(id, {
       addEventListener: (type: string, listener: (event?: any) => void) => {
         elementListeners[`${id}:${type}`] = listener;
@@ -71,6 +74,14 @@ function createSidebar() {
     search: (value: string) => {
       elements.get('filter').value = value;
       elementListeners['filter:input']();
+    },
+    unreadOnly: (value: boolean) => {
+      elements.get('unread-filter').checked = value;
+      elementListeners['unread-filter:change']();
+    },
+    messageRange: (value: string) => {
+      elements.get('message-filter').value = value;
+      elementListeners['message-filter:change']();
     },
     ages: () => ageElements.map(element => element.textContent),
     html: () => treeHtml,
@@ -186,6 +197,80 @@ describe('sidebar session ID filter', () => {
 
     expect(sidebar.html()).toContain('data-session="host-456"');
     expect(sidebar.html()).toContain('Copilot CLI session ID: sdk-peer');
+  });
+});
+
+describe('sidebar unread filter', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('combines unread and text filters, and updates when read state changes', () => {
+    const sidebar = createSidebar();
+    const sessions = [
+      { sessionId: 'unread', displayName: 'Alpha', chatSessionsPath: '/chats', totalTurns: 1, isUnread: true },
+      { sessionId: 'read', displayName: 'Beta', chatSessionsPath: '/chats', totalTurns: 1, isUnread: false }
+    ];
+    sidebar.loadSessions(sessions);
+    expect(sidebar.html()).toContain('aria-label="Unread chat"');
+    sidebar.unreadOnly(true);
+    expect(sidebar.html()).toContain('data-session="unread"');
+    expect(sidebar.html()).not.toContain('data-session="read"');
+    sidebar.search('Beta');
+    jest.advanceTimersByTime(120);
+    expect(sidebar.html()).not.toContain('data-session="unread"');
+    sidebar.loadSessions([{ ...sessions[0], isUnread: false }, { ...sessions[1], isUnread: true }]);
+    expect(sidebar.html()).toContain('data-session="read"');
+    sidebar.unreadOnly(false);
+    sidebar.search('');
+    jest.advanceTimersByTime(120);
+    expect(sidebar.html()).toContain('data-session="unread"');
+    expect(sidebar.html()).toContain('data-session="read"');
+  });
+});
+
+describe('sidebar sent-message date filter', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date(2026, 11, 1, 13));
+  });
+  afterEach(() => jest.useRealTimers());
+
+  it('uses local calendar boundaries, includes nested chat messages, and combines filters', () => {
+    const sidebar = createSidebar();
+    const session = (id: string, timestamps: number[], isUnread = true) => ({
+      sessionId: id, displayName: id, chatSessionsPath: '/chats', totalTurns: 1,
+      messageTimestamps: timestamps, isUnread
+    });
+    sidebar.loadSessions([
+      session('today', [new Date(2026, 11, 1).getTime()]),
+      session('third-day', [new Date(2026, 10, 29).getTime()], false),
+      session('too-old', [new Date(2026, 10, 28, 23, 59, 59).getTime()]),
+      session('future', [new Date(2026, 11, 2).getTime()]),
+      session('none', [])
+    ]);
+    sidebar.messageRange('today');
+    expect(sidebar.html()).toContain('data-session="today"');
+    expect(sidebar.html()).not.toContain('data-session="third-day"');
+    expect(sidebar.html()).not.toContain('data-session="future"');
+    sidebar.messageRange('three-days');
+    expect(sidebar.html()).toContain('data-session="third-day"');
+    expect(sidebar.html()).not.toContain('data-session="too-old"');
+    expect(sidebar.html()).not.toContain('data-session="none"');
+    sidebar.unreadOnly(true);
+    expect(sidebar.html()).not.toContain('data-session="third-day"');
+    sidebar.messageRange('all');
+    expect(sidebar.html()).toContain('data-session="too-old"');
+  });
+
+  it('moves the boundary across midnight without another data message', () => {
+    const sidebar = createSidebar();
+    sidebar.loadSessions([{ sessionId: 'old', displayName: 'Old', chatSessionsPath: '/chats', totalTurns: 1,
+      messageTimestamps: [new Date(2026, 11, 1, 23, 59).getTime()] }]);
+    sidebar.messageRange('today');
+    expect(sidebar.html()).toContain('data-session="old"');
+    jest.setSystemTime(new Date(2026, 11, 2, 0, 0));
+    jest.advanceTimersByTime(60000);
+    expect(sidebar.html()).not.toContain('data-session="old"');
   });
 });
 

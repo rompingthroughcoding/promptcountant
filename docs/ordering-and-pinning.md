@@ -20,3 +20,11 @@ Other providers are ignored. [nativePins.ts](../src/providers/copilot/nativePins
 VS Code keeps the state in memory and flushes workspace storage lazily (on idle and at shutdown), so a new pin can take up to about a minute to reach disk. While the sidebar is visible it checks every 5 seconds, re-reading a `state.vscdb` only when its modification time changes, and re-renders only when the pinned set changes.
 
 This depends on an undocumented VS Code storage key; if VS Code renames it, Promptcountant falls back to recency-only ordering.
+
+## Unread chats
+
+The **Unread only** checkbox below the search box shows sessions with at least one unread visible chat. A blue dot marks those sessions even when the filter is off. Tool-created subagent chats and their descendants do not count. Search and unread filtering work together; costs and workspace counts remain totals for all sessions.
+
+For Copilot CLI agent-host sessions, Promptcountant reads the per-chat read flags in `globalStorage/agent-host.db`, including its SQLite write-ahead log. For regular local chats it uses the workspace's persisted `agentSessions.model.cache`, `agentSessions.state.cache` and `agentSessions.readDateBaseline2`, applying VS Code's read timestamp and grace-period rules. When a session appears in multiple workspace caches, any unread copy is included. These are undocumented implementation details, and unsupported or missing read states cannot be matched.
+
+Read-state polling runs in a worker every five seconds while the sidebar exists. Agent-host updates normally appear after the database write; workspace state is flushed lazily by VS Code, and can lag behind the live UI. The currently focused local chat can also differ from the persisted snapshot. Promptcountant never changes VS Code's read state. A warning appears in the sidebar and details are logged to the Promptcountant output channel if a database cannot be read, the schema changes, or the VS Code runtime lacks `node:sqlite`.

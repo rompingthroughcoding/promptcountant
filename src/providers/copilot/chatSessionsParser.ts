@@ -33,6 +33,7 @@ interface LegacyResponseItem {
 }
 
 interface LegacyRequest {
+  timestamp?: number;
   message?: { text?: string };
   variableData?: { variables?: Array<{ value?: unknown }> };
   response?: LegacyResponseItem[] | { result?: LegacyRequestResult };
@@ -354,39 +355,7 @@ function parseJsonlChatSessionFile(
     return null;
   }
 
-  const lines = raw.split('\n');
-  const state: SessionState = {};
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-
-    let parsed: ChatSessionLine;
-    try {
-      parsed = JSON.parse(trimmed) as ChatSessionLine;
-    } catch {
-      // Truncated or malformed line — skip
-      continue;
-    }
-
-    if (parsed.kind === 0) {
-      // Full snapshot — actual session state is wrapped in `v`
-      if (parsed.v && typeof parsed.v === 'object') {
-        Object.assign(state, parsed.v);
-      }
-    } else if (parsed.kind === 1) {
-      // Incremental patch
-      setByPath(state as Record<string, unknown>, parsed.k, parsed.v);
-    } else if (parsed.kind === 2) {
-      // Array splice — insert items into an array at path k
-      spliceByPath(
-        state as Record<string, unknown>,
-        parsed.k,
-        parsed.i,
-        Array.isArray(parsed.v) ? parsed.v : []
-      );
-    }
-  }
+  const state = replayChatSession(raw);
 
   // Build session display name
   const customTitle = typeof state.customTitle === 'string' ? state.customTitle : null;
@@ -469,6 +438,59 @@ function parseJsonlChatSessionFile(
   }
 
   return { sessionInfo, turns };
+}
+
+function replayChatSession(raw: string): SessionState {
+  const lines = raw.split('\n');
+  const state: SessionState = {};
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    let parsed: ChatSessionLine;
+    try {
+      parsed = JSON.parse(trimmed) as ChatSessionLine;
+    } catch {
+      // Truncated or malformed line — skip
+      continue;
+    }
+
+    if (parsed.kind === 0) {
+      // Full snapshot — actual session state is wrapped in `v`
+      if (parsed.v && typeof parsed.v === 'object') {
+        Object.assign(state, parsed.v);
+      }
+    } else if (parsed.kind === 1) {
+      // Incremental patch
+      setByPath(state as Record<string, unknown>, parsed.k, parsed.v);
+    } else if (parsed.kind === 2) {
+      // Array splice — insert items into an array at path k
+      spliceByPath(
+        state as Record<string, unknown>,
+        parsed.k,
+        parsed.i,
+        Array.isArray(parsed.v) ? parsed.v : []
+      );
+    }
+  }
+
+  return state;
+}
+
+/** Sent-message timestamps, including requests whose response is still running. */
+export function chatMessageTimestamps(raw: string, legacy: boolean): number[] {
+  if (legacy) {
+    const data = JSON.parse(raw) as LegacySessionFile;
+    return (data.requests ?? []).map(request => {
+      const response = request.response;
+      const result = response && !Array.isArray(response) ? response.result : undefined;
+      return request.timestamp ?? result?.timings?.requestSent;
+    }).filter((timestamp): timestamp is number => typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0);
+  }
+  return (replayChatSession(raw).requests ?? [])
+    .map(request => request?.timestamp)
+    .filter((timestamp): timestamp is number => typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0);
 }
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────

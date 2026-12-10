@@ -6,6 +6,7 @@ import {
   AGENT_HOST_WORKSPACE_HASH_PREFIX,
   agentHostDbPathForWorkspaceStorage,
   cliSessionIdFromChatPath,
+  cliMessageTimestamps,
   defaultCliSessionStateRoot,
   discoverAgentHostSessions,
   parseCliEventsFile,
@@ -20,6 +21,14 @@ const usage = (model: string, extra: Record<string, unknown> = {}): Record<strin
 });
 
 describe('agentHostSessions', () => {
+  it('finds sent messages even before usage exists, and ignores assistant events', () => {
+    const raw = [
+      event('user.message', { content: 'first' }, 'a', '2026-10-28T13:00:00Z'),
+      event('assistant.message', {}, 'b', '2026-10-28T14:00:00Z'),
+      event('user.message', { content: 'still running' }, 'c', '2026-10-28T15:00:00Z')
+    ].join('\n');
+    expect(cliMessageTimestamps(raw)).toEqual([Date.parse('2026-10-28T13:00:00Z'), Date.parse('2026-10-28T15:00:00Z')]);
+  });
   let tmpDir: string;
 
   beforeEach(() => {

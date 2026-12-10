@@ -5,7 +5,8 @@ import {
   parseChatSessionFile,
   listSessionIds,
   listSessionFiles,
-  resolveSessionFilePath
+  resolveSessionFilePath,
+  chatMessageTimestamps
 } from '../src/providers/copilot/chatSessionsParser';
 
 function writeLines(filePath: string, lines: object[]): void {
@@ -13,6 +14,17 @@ function writeLines(filePath: string, lines: object[]): void {
 }
 
 describe('chatSessionsParser', () => {
+  it('extracts timestamps of sent requests even while responses are incomplete', () => {
+    const raw = [
+      { kind: 0, v: { requests: [{ timestamp: 100, modelState: { value: 0 } }] } },
+      { kind: 2, k: ['requests'], v: [{ timestamp: 200 }] },
+      { kind: 1, k: ['requests', 0, 'timestamp'], v: 150 }
+    ].map(line => JSON.stringify(line)).join('\n');
+    expect(chatMessageTimestamps(raw, false)).toEqual([150, 200]);
+    expect(chatMessageTimestamps(JSON.stringify({ requests: [
+      { response: { result: { timings: { requestSent: 300 } } } }, { message: { text: 'missing date' } }
+    ] }), true)).toEqual([300]);
+  });
   let tmpDir: string;
 
   beforeEach(() => {

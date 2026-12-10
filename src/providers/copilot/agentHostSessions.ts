@@ -232,6 +232,18 @@ interface CliEvent {
   };
 }
 
+export function cliMessageTimestamps(raw: string): number[] {
+  const timestamps: number[] = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    const event = parseJson<CliEvent & { type?: string }>(line);
+    if (event?.type !== 'user.message' || !event.timestamp) continue;
+    const timestamp = Date.parse(event.timestamp);
+    if (Number.isFinite(timestamp)) timestamps.push(timestamp);
+  }
+  return timestamps;
+}
+
 function toCount(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }

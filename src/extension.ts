@@ -91,7 +91,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         );
       }
     }
-  });
+  }, workspaceStoragePaths, message => output?.appendLine(`[unread] ${message}`));
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(SessionsSidebarProvider.viewType, sidebar)
   );

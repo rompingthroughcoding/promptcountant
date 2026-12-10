@@ -45,7 +45,7 @@ export function parsePinnedChatSessionIds(stateCacheJson: string | null): Set<st
   return pinned;
 }
 
-function decodePinnedSessionId(resource: string): string | null {
+export function decodePinnedSessionId(resource: string): string | null {
   let url: URL;
   try {
     url = new URL(resource);
@@ -53,7 +53,12 @@ function decodePinnedSessionId(resource: string): string | null {
     return null;
   }
 
-  const pathId = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+  let pathId: string;
+  try {
+    pathId = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+  } catch {
+    return null;
+  }
   if (!pathId) return null;
   let sessionId: string;
   if (url.protocol === LOCAL_CHAT_SESSION_SCHEME) {

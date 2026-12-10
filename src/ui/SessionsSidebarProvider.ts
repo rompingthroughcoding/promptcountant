@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
+import { Worker } from 'worker_threads';
 import { PromptAnalyzerDb } from '../storage/database';
 import { DbWorkspace, DbSession, ReportScope } from '../types';
 import { sortSessionsByPinAndRecency, sortWorkspacesByPinnedSession } from './sessionOrdering';
@@ -33,6 +35,8 @@ interface SessionPayload {
   costLabel: string;
   updatedAt: number | null;
   isPinned: boolean;
+  isUnread: boolean;
+  messageTimestamps: number[];
   /** Copilot CLI session id for agent-host sessions; null for regular chats. */
   cliSessionId: string | null;
   additionalCliSessionIds: string[];
@@ -48,6 +52,7 @@ interface IncomingMessage {
   label?: string;
   requestId?: string;
   fileIndex?: number;
+  enabled?: boolean;
 }
 
 /**
@@ -68,6 +73,13 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
   private _view: vscode.WebviewView | undefined;
   private _lastStatus: string | null = null;
   private _pinSignature = '';
+  private _unreadSessionIds = new Set<string>();
+  private _unreadError: string | null = null;
+  private _messageError: string | null = null;
+  private _messageTimestamps = new Map<string, number[]>();
+  private _messageFilterEnabled = false;
+  private _unreadWorker: Worker | undefined;
+  private _messageSessionsSignature = '';
   private _fileRequests = new Map<string, { requestId: string; version: string; files?: SessionFile[] }>();
 
   constructor(
@@ -79,7 +91,9 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       onOpenInExplorer: (workspacePath: string | null) => void;
       onOpenReport: (scope: ReportScope) => void;
       onRevealSessionFile: (sessionId: string, chatSessionsPath: string) => void;
-    }
+    },
+    private readonly workspaceStoragePaths: string[] = [],
+    private readonly logUnreadError: (message: string) => void = () => undefined
   ) {}
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -90,13 +104,54 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
     };
     webviewView.webview.html = this.getHtml();
 
+    const unreadWorker = new Worker(path.join(__dirname, '..', 'workers', 'unreadWorker.js'), {
+      workerData: { workspaceStoragePaths: this.workspaceStoragePaths }
+    });
+    this._unreadWorker = unreadWorker;
+    let disposed = false;
+    const reportUnreadError = (message: string | null): void => {
+      if (message && message !== this._unreadError) this.logUnreadError(message);
+      this._unreadError = message;
+      webviewView.webview.postMessage({ type: 'unreadError', message });
+    };
+    unreadWorker.on('message', (message: { ids?: string[]; error?: string | null; messages?: Record<string, number[]>; messageError?: string | null }) => {
+      reportUnreadError(message.error ?? null);
+      const messageError = message.messageError ?? (message.ids ? null : message.error ?? null);
+      if (messageError && messageError !== this._messageError) this.logUnreadError(`Sent-message filter: ${messageError}`);
+      this._messageError = messageError;
+      webviewView.webview.postMessage({ type: 'messageError', message: messageError });
+      let changed = false;
+      if (message.ids) {
+        const previous = [...this._unreadSessionIds].sort().join('|');
+        this._unreadSessionIds = new Set(message.ids);
+        changed = [...this._unreadSessionIds].sort().join('|') !== previous;
+      }
+      if (message.messages) {
+        const previous = JSON.stringify([...this._messageTimestamps]);
+        this._messageTimestamps = new Map(Object.entries(message.messages));
+        changed ||= JSON.stringify([...this._messageTimestamps]) !== previous;
+      }
+      if (changed) this.postData();
+    });
+    unreadWorker.on('error', error => {
+      reportUnreadError(error.message);
+      this._messageError = error.message;
+      webviewView.webview.postMessage({ type: 'messageError', message: error.message });
+    });
+    unreadWorker.on('exit', code => {
+      if (!disposed) reportUnreadError(`Unread state worker exited unexpectedly with code ${code}`);
+    });
     const pinPoll = setInterval(() => {
       if (webviewView.visible && this.readPinnedSessionIds().changed) {
         this.postData();
       }
     }, NATIVE_PIN_POLL_MS);
     webviewView.onDidDispose(() => {
+      disposed = true;
+      if (this._unreadWorker === unreadWorker) this._unreadWorker = undefined;
+      this._messageSessionsSignature = '';
       clearInterval(pinPoll);
+      void unreadWorker.terminate();
       this._fileRequests.clear();
       if (this._view === webviewView) this._view = undefined;
     });
@@ -123,12 +178,19 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
           // the file has not changed since the last load.
           this.db.reloadIfChanged();
           this.postData();
+          webviewView.webview.postMessage({ type: 'unreadError', message: this._unreadError });
+          webviewView.webview.postMessage({ type: 'messageError', message: this._messageError });
           // Replay the last scan status so the banner shows the correct state
           // when the sidebar is opened after a scan has already started/completed.
           this.setStatus(this._lastStatus);
           break;
         case 'refresh':
           this.db.reload();
+          this.postData();
+          break;
+        case 'messageFilter':
+          this._messageFilterEnabled = msg.enabled === true;
+          this._messageSessionsSignature = '';
           this.postData();
           break;
         case 'openSession':
@@ -196,6 +258,14 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
         this.toWorkspacePayload(workspace, sessions, pinnedSessionIds)
       )
     );
+    const messageSessions = workspaceSessions.flatMap(({ sessions }) => sessions.map(session => ({
+      sessionId: session.session_id, chatSessionsPath: session.chat_sessions_path
+    })));
+    const signature = JSON.stringify([this._messageFilterEnabled, messageSessions]);
+    if (signature !== this._messageSessionsSignature) {
+      this._messageSessionsSignature = signature;
+      this._unreadWorker?.postMessage({ enabled: this._messageFilterEnabled, sessions: messageSessions });
+    }
     const totalCost = payload.reduce((sum, w) => sum + w.cost, 0);
     this._view.webview.postMessage({ type: 'data', workspaces: payload, totalCost });
   }
@@ -264,6 +334,8 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
             costLabel: s.total_cost != null ? `$${s.total_cost.toFixed(2)}` : '',
             updatedAt: s.updated_at,
             isPinned: pinnedSessionIds.has(s.session_id),
+            isUnread: this._unreadSessionIds.has(s.session_id),
+            messageTimestamps: this._messageTimestamps.get(s.session_id) ?? [],
             cliSessionId,
             additionalCliSessionIds
           };
@@ -353,6 +425,25 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       text-overflow: ellipsis;
     }
     .filter-clear.visible { display: inline-block; }
+    .unread-filter {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 0 8px 6px;
+    }
+    .unread-filter input { margin: 0; }
+    .message-filter { display: flex; align-items: center; gap: 6px; padding: 0 8px 6px; }
+    .message-filter select {
+      color: var(--vscode-dropdown-foreground);
+      background: var(--vscode-dropdown-background);
+      border: 1px solid var(--vscode-dropdown-border, transparent);
+      font: inherit;
+    }
+    .unread-warning {
+      padding: 3px 8px;
+      color: var(--vscode-editorWarning-foreground, var(--vscode-foreground));
+    }
+    .unread-warning[hidden] { display: none; }
 
     .tree {
       flex: 1 1 auto;
@@ -405,6 +496,14 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       margin-left: 4px;
       color: var(--vscode-editorWarning-foreground, var(--vscode-foreground));
       font-size: 0.9em;
+      flex: 0 0 auto;
+    }
+    .row .unread-indicator {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--vscode-focusBorder, #007acc);
+      margin-left: 5px;
       flex: 0 0 auto;
     }
     .row .modified-age {
@@ -486,6 +585,16 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
     <input id="filter" type="text" placeholder="Filter workspaces &amp; sessions…" autocomplete="off" spellcheck="false" />
     <button id="filter-clear" class="filter-clear" aria-label="Clear filter" title="Clear filter">×</button>
   </div>
+  <label class="unread-filter"><input id="unread-filter" type="checkbox" /> Unread only</label>
+  <label class="message-filter" for="message-filter">Sent message in
+    <select id="message-filter">
+      <option value="all">Any time</option>
+      <option value="today">Today</option>
+      <option value="three-days">Last 3 days</option>
+    </select>
+  </label>
+  <div id="unread-warning" class="unread-warning" role="status" hidden></div>
+  <div id="message-warning" class="unread-warning" role="status" hidden></div>
   <div id="scan-status" class="scan-status" role="status" aria-live="polite" hidden>
     <div class="scan-spinner" aria-hidden="true"></div>
     <span id="scan-status-text" class="scan-status-text"></span>
@@ -504,6 +613,8 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       sessionFiles: new Map(),
       fileRequestId: 0,
       filter: '',
+      unreadOnly: false,
+      messageRange: 'all',
       status: ''
     };
 
@@ -514,6 +625,8 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       if (Array.isArray(prev.filesExpanded)) state.filesExpanded = new Set(prev.filesExpanded);
       if (typeof prev.providerExpanded === 'boolean') state.providerExpanded = prev.providerExpanded;
       if (typeof prev.filter === 'string') state.filter = prev.filter;
+      if (typeof prev.unreadOnly === 'boolean') state.unreadOnly = prev.unreadOnly;
+      if (['all', 'today', 'three-days'].includes(prev.messageRange)) state.messageRange = prev.messageRange;
     }
 
     function persist() {
@@ -521,7 +634,9 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
         expanded: Array.from(state.expanded),
         filesExpanded: Array.from(state.filesExpanded),
         providerExpanded: state.providerExpanded,
-        filter: state.filter
+        filter: state.filter,
+        unreadOnly: state.unreadOnly,
+        messageRange: state.messageRange
       });
     }
 
@@ -535,6 +650,15 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
     }
 
     function matchesFilter(workspace, session) {
+      if (state.unreadOnly && !session.isUnread) return false;
+      if (state.messageRange !== 'all') {
+        const start = new Date();
+        start.setHours(0, 0, 0, 0);
+        const end = new Date(start);
+        end.setDate(end.getDate() + 1);
+        if (state.messageRange === 'three-days') start.setDate(start.getDate() - 2);
+        if (!(session.messageTimestamps || []).some(timestamp => timestamp >= start.getTime() && timestamp < end.getTime())) return false;
+      }
       if (!state.filter) return true;
       const f = state.filter.toLowerCase();
       return (
@@ -601,8 +725,9 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
         return;
       }
 
-      const filterActive = state.filter.length > 0;
+      const filterActive = state.filter.length > 0 || state.unreadOnly || state.messageRange !== 'all';
       const out = [];
+      let matchedSessions = 0;
 
       // Inline SVG for the Copilot root icon. From vscode-icons/vscode-icons
       // (MIT-licensed), recolored via currentColor to match the tree foreground.
@@ -627,6 +752,7 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
         for (const ws of state.data) {
           // Filter the sessions for this workspace
           const visibleSessions = ws.sessions.filter(s => matchesFilter(ws, s));
+          matchedSessions += visibleSessions.length;
           if (filterActive && visibleSessions.length === 0) continue;
 
           // When filtering, force-expand matching workspaces so the user
@@ -663,6 +789,9 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
               const pinIndicator = s.isPinned
                 ? '<span class="pin-indicator" title="Pinned in VS Code Chat" aria-label="Pinned">📌</span>'
                 : '';
+              const unreadIndicator = s.isUnread
+                ? '<span class="unread-indicator" title="Unread chat" role="img" aria-label="Unread chat"></span>'
+                : '';
               out.push(
                 '<div class="row level-2" data-action="open-session" ' +
                     'data-session="' + escapeHtml(s.sessionId) + '" ' +
@@ -673,6 +802,7 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
                   '<span class="icon">' + chatIcon + '</span>' +
                   '<span class="label">' + escapeHtml(s.displayName) + '</span>' +
                   pinIndicator +
+                  unreadIndicator +
                   '<span class="desc">' + escapeHtml(turnsLabel) + '</span>' +
                   modifiedAge +
                   (s.costLabel ? '<span class="cost">' + escapeHtml(s.costLabel) + '</span>' : '') +
@@ -702,6 +832,9 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
                       '<span class="label">' + escapeHtml(name) + '</span>' +
                       '<span class="desc">' + (file.edited ? 'Edited' : 'Referenced') + '</span></div>');
                   });
+                }
+                if (filterActive && matchedSessions === 0) {
+                  out.push('<div class="empty-msg">No matching sessions.</div>');
                 }
               }
             }
@@ -890,6 +1023,23 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
     // Filter input
     const input = document.getElementById('filter');
     const clearBtn = document.getElementById('filter-clear');
+    const unreadFilter = document.getElementById('unread-filter');
+    const messageFilter = document.getElementById('message-filter');
+    messageFilter.value = state.messageRange;
+    messageFilter.addEventListener('change', () => {
+      state.messageRange = messageFilter.value;
+      if (state.messageRange !== 'all') state.providerExpanded = true;
+      vscode.postMessage({ type: 'messageFilter', enabled: state.messageRange !== 'all' });
+      persist();
+      render();
+    });
+    unreadFilter.checked = state.unreadOnly;
+    unreadFilter.addEventListener('change', () => {
+      state.unreadOnly = unreadFilter.checked;
+      if (state.unreadOnly) state.providerExpanded = true;
+      persist();
+      render();
+    });
     input.value = state.filter;
     clearBtn.classList.toggle('visible', state.filter.length > 0);
 
@@ -936,6 +1086,21 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
       } else if (msg.type === 'status') {
         state.status = msg.message || '';
         render();
+      } else if (msg.type === 'unreadError') {
+        const warning = document.getElementById('unread-warning');
+        warning.textContent = msg.message ? 'Unread state unavailable for some sessions. See Promptcountant output.' : '';
+        if (msg.message) warning.removeAttribute('hidden');
+        else warning.setAttribute('hidden', '');
+        if (msg.message && state.messageRange !== 'all') {
+          const messageWarning = document.getElementById('message-warning');
+          messageWarning.textContent = 'Sent-message dates may be incomplete. See Promptcountant output.';
+          messageWarning.removeAttribute('hidden');
+        }
+      } else if (msg.type === 'messageError') {
+        const warning = document.getElementById('message-warning');
+        warning.textContent = msg.message ? 'Sent-message dates unavailable for some sessions. See Promptcountant output.' : '';
+        if (msg.message) warning.removeAttribute('hidden');
+        else warning.setAttribute('hidden', '');
       } else if (msg.type === 'collapseAll') {
         state.expanded.clear();
         state.filesExpanded.clear();
@@ -945,11 +1110,13 @@ export class SessionsSidebarProvider implements vscode.WebviewViewProvider {
     });
 
     setInterval(updateModifiedAges, 30000);
+    setInterval(() => { if (state.messageRange !== 'all') render(); }, 60000);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) updateModifiedAges();
     });
 
     vscode.postMessage({ type: 'ready' });
+    if (state.messageRange !== 'all') vscode.postMessage({ type: 'messageFilter', enabled: true });
   </script>
 </body>
 </html>`;
